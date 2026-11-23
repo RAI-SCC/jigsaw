@@ -5,7 +5,7 @@ from typing import Any, Protocol, cast
 import torch
 import torch.distributed as dist
 
-from jigsaw._core.autocast import cast_to_autocast_dtype
+from jigsaw._core.autocast import cast_to_autocast_dtype, low_precision_backward_dtype
 from jigsaw._core.vmap import check_not_vmapped, to_front
 
 from ._config import LinearConfig
@@ -22,6 +22,7 @@ class LinearCtx(Protocol):
     model_group: dist.ProcessGroup
     w_dtype: torch.dtype
     w_shape: torch.Size
+    compute_dtype: torch.dtype
 
 
 def _contiguous(t: torch.Tensor | None) -> torch.Tensor | None:
@@ -33,6 +34,23 @@ def _contiguous(t: torch.Tensor | None) -> torch.Tensor | None:
     operand can be a transposed view. A no-op for a contiguous tensor.
     """
     return None if t is None else t.contiguous()
+
+
+def _sum_to_size(
+    t: torch.Tensor, shape: torch.Size, dtype: torch.dtype
+) -> torch.Tensor:
+    """``t.sum_to_size(shape)``, accumulated in and returned as ``dtype``.
+
+    Reduces a low-precision gradient straight into the parameter dtype without
+    materializing an upcast copy of ``t`` first.
+    """
+    lead = t.ndim - len(shape)
+    dims = list(range(lead)) + [
+        lead + i for i, s in enumerate(shape) if s == 1 and t.shape[lead + i] != 1
+    ]
+    if not dims:
+        return t.to(dtype)
+    return t.sum(dim=dims, keepdim=True, dtype=dtype).reshape(shape)
 
 
 def _setup_linear_ctx(ctx: torch.autograd.function.FunctionCtx, inputs: Any) -> None:
@@ -166,6 +184,12 @@ class _XWT(torch.autograd.Function):
     ) -> None:
         """Save the tensors and metadata for the backward pass."""
         _setup_linear_ctx(ctx, inputs)
+        x, w = inputs[0], inputs[1]
+        # Under bf16 autocast the backward GEMMs run in bf16, the dtype the
+        # forward GEMMs ran in (like torch's own autocast linear). Otherwise,
+        # fp16 autocast included, they run in the weight's dtype as before.
+        c = cast(LinearCtx, ctx)
+        c.compute_dtype = low_precision_backward_dtype(x.device.type) or w.dtype
 
     @staticmethod
     def backward(
@@ -201,12 +225,15 @@ class _XWT(torch.autograd.Function):
         )
         mm_kernels = ctx.config.mm_kernels
 
-        # Under autocast, grad_output comes in the autocast dtype; run the
-        # backward in the weight's dtype so grad_weight matches the parameter.
-        grad_output = grad_output.to(ctx.w_dtype).contiguous()
+        # Run the GEMMs (and their communication) in the forward's compute
+        # dtype, i.e. bf16 under bf16 autocast. The weight and bias gradients
+        # are then reduced with accumulation in the parameter dtype; autograd
+        # casts grad_input back to the input's dtype.
+        cd = ctx.compute_dtype
+        grad_output = grad_output.to(cd).contiguous()
         if input is not None:
-            input = input.to(ctx.w_dtype).contiguous()
-        weight = _contiguous(weight)
+            input = input.to(cd).contiguous()
+        weight = _contiguous(None if weight is None else weight.to(cd))
         # needs_input_grad is the same on every rank of the model group (all
         # ranks freeze the same parameters), so every rank skips the same
         # collectives.
@@ -222,9 +249,9 @@ class _XWT(torch.autograd.Function):
         # Sum over the batch axes the weight and bias broadcast over; a
         # vmapped weight/bias keeps its members axis.
         if grad_weight is not None:
-            grad_weight = grad_weight.sum_to_size(ctx.w_shape)
+            grad_weight = _sum_to_size(grad_weight, ctx.w_shape, ctx.w_dtype)
         if need_b and bias is not None:
-            grad_b = grad_output.sum_to_size(bias.shape)
+            grad_b = _sum_to_size(grad_output, bias.shape, bias.dtype)
 
         return grad_input, grad_weight, grad_b, None, None, None, None
 

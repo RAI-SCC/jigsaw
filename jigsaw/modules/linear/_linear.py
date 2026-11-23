@@ -9,6 +9,7 @@ import torch.distributed as dist
 from torch.nn.parameter import Parameter
 
 from jigsaw import init, parallel
+from jigsaw._core.autocast import low_precision_backward_dtype
 from jigsaw._core.comm import CommOp
 from jigsaw._core.config import check_config
 from jigsaw._core.shard_repr import shard_repr
@@ -242,6 +243,14 @@ class DistributedLinear(torch.nn.Module):
                 f"merge_weights / reshard_parameters still work on this mesh."
             )
         weight, bias = parallel.sync_grad(self.weight, self.bias)
+        # Under bf16 autocast, cast the input once here, outside the Function, so
+        # ``_XWT`` saves the bf16 copy for its bf16 backward instead of the
+        # (possibly fp32) original; autograd casts the input gradient back.
+        # Weight and bias stay in the parameter dtype so their gradients
+        # accumulate in it.
+        bwd_dtype = low_precision_backward_dtype(x.device.type)
+        if bwd_dtype is not None:
+            x = x.to(bwd_dtype)
         cij = self.XWT(
             x,
             weight,
