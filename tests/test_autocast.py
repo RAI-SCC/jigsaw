@@ -10,6 +10,11 @@ hand and these tests pin the contract:
 * the matmul family (``XWT`` / ``XW`` / ``XTW`` (bias included), attention,
   ring attention, ``ConvNd`` / ``ConvTransposeNd``) runs forward in the autocast
   dtype and reconciles gradients to the fp32 parameter dtype in backward;
+  under bf16 autocast, ``XWT`` (``DistributedLinear``) also runs its backward
+  GEMMs in bf16, like torch's own autocast linear, and reduces the weight and
+  bias gradients with accumulation in the parameter dtype (fp16 gradients could
+  underflow without loss scaling, so under fp16 its backward stays in the
+  parameter dtype);
 * LayerNorm and softmax follow stock-AMP fp32-list semantics: computed and
   emitted in fp32 under autocast even when fed bf16/fp16;
 * nothing goes non-finite, and every result tracks a high-precision reference.
@@ -22,7 +27,8 @@ Known quirks this file documents rather than hides:
   parameter set (it force-casts q/k/v), so attention tests use fp32 params.
 * ring attention drives its forward under autocast (bf16/fp16 saved tensors) and
   ``ring_backward`` reconciles them to the ``w_qkv`` (master) dtype before the
-  cores run: the same backward-in-master-precision rule ``XWT`` follows.
+  cores run, i.e. its backward stays in master precision (``XWT`` under bf16
+  no longer does; see above).
 """
 
 import contextlib
@@ -87,7 +93,12 @@ def _forward_backward(
 @pytest.mark.parametrize("base_dtype", _BASE_DTYPES)
 @pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])
 class TestAutocastLinear:
-    """XWT: forward emits the autocast dtype (bias included), backward the param dtype."""
+    """XWT: forward emits the autocast dtype (bias included), backward the param dtype.
+
+    The backward GEMMs run in bf16 under bf16 autocast and in the parameter dtype
+    under fp16 autocast; the input, weight and bias gradients come back in the
+    parameter dtype and track the reference either way.
+    """
 
     @pytest.mark.dist(4)
     def test_autocast_linear(
@@ -117,9 +128,11 @@ class TestAutocastLinear:
         ).contiguous()
 
         y, dx = _forward_backward(model, x, device, autocast_dtype, autocast=True)
+        grads = {n: p.grad.detach().clone() for n, p in model.named_parameters()}
         y_ref, dx_ref = _forward_backward(
             model, x, device, autocast_dtype, autocast=False
         )
+        grads_ref = {n: p.grad.detach().clone() for n, p in model.named_parameters()}
 
         assert y.dtype == autocast_dtype, f"forward output is {y.dtype}"
         assert dx.dtype == base_dtype, f"input grad is {dx.dtype}, not the param dtype"
@@ -129,6 +142,12 @@ class TestAutocastLinear:
         atol, rtol = _TOL[autocast_dtype]
         assert_close("output", y.to(base_dtype), y_ref, atol, rtol, device, group)
         assert_close("input grad", dx, dx_ref, atol, rtol, device, group)
+
+        assert len(grads) == (2 if bias else 1), f"unexpected params {list(grads)}"
+        for name, g in grads.items():
+            assert g.dtype == base_dtype, f"{name} grad is {g.dtype}, not {base_dtype}"
+            assert torch.isfinite(g).all(), f"non-finite {name} grad"
+            assert_close(f"{name} grad", g, grads_ref[name], atol, rtol, device, group)
 
 
 @pytest.mark.parametrize("autocast_dtype", _AUTOCAST_DTYPES)
