@@ -88,7 +88,9 @@ def gather_results(
         torch.zeros(x.shape, dtype=x.dtype, device=x.device)
         for _ in range(n_rows * n_cols)
     ]
-    torch.distributed.all_gather(tensor_list, x, group=process_mesh_dict[pm_key_model])
+    torch.distributed.all_gather(
+        tensor_list, x.contiguous(), group=process_mesh_dict[pm_key_model]
+    )
     batch_dims, h, w = x.shape[:-2], x.shape[-2], x.shape[-1]
     ndim = len(batch_dims)
     perm = list(range(2, 2 + ndim)) + [0, 2 + ndim, 1, 2 + ndim + 1]

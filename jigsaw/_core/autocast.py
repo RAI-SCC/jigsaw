@@ -6,6 +6,7 @@ these helpers apply its dtype policy explicitly.
 * :func:`cast_to_autocast_dtype` casts down to the autocast dtype.
 * :func:`promote_to_fp32_under_autocast` promotes up to fp32.
 * :func:`resolve_matmul_dtype` gives the dtype a matmul produces.
+* :func:`low_precision_backward_dtype` gives the dtype a backward may run in.
 """
 
 from __future__ import annotations
@@ -26,6 +27,31 @@ def _reference_device_type(
     for t in tensors:
         if t is not None:
             return t.device.type
+    return None
+
+
+def low_precision_backward_dtype(device_type: str) -> torch.dtype | None:
+    """Dtype a backward pass may run in below the parameter dtype.
+
+    Only bf16 autocast qualifies: bf16 has the fp32 exponent range, so its
+    gradients need no loss scaling. fp16 gradients can underflow without a
+    ``GradScaler``, so under fp16 autocast the backward keeps the parameter dtype.
+
+    Parameters
+    ----------
+    device_type : str
+        Device type to check autocast on, e.g. ``"cuda"``.
+
+    Returns
+    -------
+    torch.dtype | None
+        ``torch.bfloat16`` under bf16 autocast, otherwise ``None``.
+    """
+    if (
+        torch.is_autocast_enabled(device_type)
+        and torch.get_autocast_dtype(device_type) == torch.bfloat16
+    ):
+        return torch.bfloat16
     return None
 
 
