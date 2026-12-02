@@ -88,7 +88,6 @@ def gather_results(
         torch.zeros(x.shape, dtype=x.dtype, device=x.device)
         for _ in range(n_rows * n_cols)
     ]
-    # NCCL only gathers contiguous tensors (e.g. not the gradient of a strided operand).
     torch.distributed.all_gather(
         tensor_list, x.contiguous(), group=process_mesh_dict[pm_key_model]
     )
