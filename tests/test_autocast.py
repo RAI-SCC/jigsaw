@@ -91,13 +91,7 @@ def _forward_backward(
 class TestAutocastLinear:
     """XWT: forward emits the autocast dtype (bias included), backward the param dtype.
 
-<<<<<<< HEAD
     All gradients are checked, including under bf16, where the backward runs in bf16.
-=======
-    The backward GEMMs run in bf16 under bf16 autocast and in the parameter dtype
-    under fp16 autocast; the input, weight and bias gradients come back in the
-    parameter dtype and track the reference either way.
->>>>>>> c496a05b8b63c0bfec458b164f4a34bae9741039
     """
 
     @pytest.mark.dist(4)
