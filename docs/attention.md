@@ -26,9 +26,10 @@
   backward; set `JIGSAW_TE_FP8_UPDATE_BWD_SCALES=0` if TE Linear layers in the same
   autocast region, or the training loop, already call
   `FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)` once per step.
-  The amax is max-reduced over the world group (one small all-reduce per layer in the
-  forward and backward; every rank must make the same attention calls). Set
-  `JIGSAW_TE_FP8_REDUCE_AMAX=0` to keep the scales local.
+  The amax is max-reduced over the channel group, whose ranks hold the heads of the
+  same tokens (one small all-reduce per attention call in the forward and backward);
+  spatial ranks, data-parallel replicas and the non-distributed `Attention` keep their
+  scales local. Set `JIGSAW_TE_FP8_REDUCE_AMAX=0` to keep every scale local.
   For ring and Ulysses attention use `JIGSAW_TE_CORE=cudnn_fp8` instead: the cuDNN
   core with FP8 attention GEMMs, which returns the softmax LSE the ring merges with.
   Q/K/V/O/dO/dQKV use current scaling (no state), S is fixed at the E4M3 maximum, and

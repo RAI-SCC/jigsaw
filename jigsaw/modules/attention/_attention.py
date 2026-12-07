@@ -676,7 +676,8 @@ class DistributedAttention(torch.nn.Module):
             case AttnBackend.TE:
                 if te_core.dpa_fp8_requested():
                     return self._build_te_dpa_fp8(
-                        self.embed_dim // (self.heads * self.channel_group.size())
+                        self.embed_dim // (self.heads * self.channel_group.size()),
+                        te_core.dpa_fp8_amax_group(self.channel_group),
                     )
                 # Resolved once here so nothing branches per call; see
                 # `_functional.cores.te.select_core`.
@@ -810,7 +811,7 @@ class DistributedAttention(torch.nn.Module):
         return cast(torch.Tensor, out)
 
     def _build_te_dpa_fp8(
-        self: _TEFp8Host, head_dim: int
+        self: _TEFp8Host, head_dim: int, amax_group: dist.ProcessGroup | None
     ) -> Callable[..., torch.Tensor]:
         """Build ``te.DotProductAttention`` with an FP8 delayed-scaling recipe.
 
@@ -818,9 +819,7 @@ class DistributedAttention(torch.nn.Module):
         Delayed scaling writes O and dQ/dK/dV in FP8, which cuDNN also serves on
         sm90 (current scaling needs sm100). S's scale is fixed at the E4M3 maximum
         on TE >= 2.16 (see :func:`._functional.cores.te.dpa_fp8_recipe`). The amax
-        is max-reduced over the world group, which only makes the scales more
-        conservative; every rank must then make the same attention calls
-        (``JIGSAW_TE_FP8_REDUCE_AMAX=0`` keeps the scales local, with no collective).
+        is max-reduced over ``amax_group`` unless ``JIGSAW_TE_FP8_REDUCE_AMAX=0``.
         :class:`Attention` shares this builder, so it reads only ``heads``,
         ``dropout_p`` and ``scale`` from the module.
 
@@ -828,6 +827,10 @@ class DistributedAttention(torch.nn.Module):
         ----------
         head_dim : int
             Per-head embedding dimension.
+        amax_group : dist.ProcessGroup | None
+            Group to reduce the amax over
+            (:func:`._functional.cores.te.dpa_fp8_amax_group`); ``None`` keeps the
+            scales local.
 
         Returns
         -------
@@ -836,11 +839,11 @@ class DistributedAttention(torch.nn.Module):
         """
         import transformer_engine.pytorch as te
 
-        reduce_amax = te_core.dpa_fp8_reduce_amax()
+        # TE's ``None`` group defaults to the world group.
+        reduce_amax = amax_group is not None and te_core.dpa_fp8_reduce_amax()
         self._te_fp8_recipe, self._te_fp8_fixed_s = te_core.dpa_fp8_recipe(reduce_amax)
         self._te_fp8_reduce_amax = reduce_amax
-        # ``None`` is TE's default (world) group; it also covers an uninitialized run.
-        self._te_amax_group = dist.group.WORLD if reduce_amax else None
+        self._te_amax_group = amax_group if reduce_amax else None
         self._te_update_bwd_scales = te_core.dpa_fp8_update_bwd_scales()
         self._te_dpa = te.DotProductAttention(
             self.heads,
@@ -1350,7 +1353,8 @@ class Attention(torch.nn.Module):
         self.te = self.attn_backend == AttnBackend.TE
         if self.te and te_core.dpa_fp8_requested():
             te_core.check_head_dim(self.head_dim, torch.device(device or "cuda"))
-            self.attn_core = self._build_te_dpa_fp8(self.head_dim)
+            # One rank holds the whole layer: no amax reduction.
+            self.attn_core = self._build_te_dpa_fp8(self.head_dim, None)
         elif self.te:
             self.te_core = te_core.select_core(torch.device(device or "cuda"))
             self.attn_core = self._transformer_attn_core

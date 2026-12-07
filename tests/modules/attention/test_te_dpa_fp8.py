@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+import jigsaw
 from jigsaw.modules.attention import _attention as attention
 from jigsaw.modules.attention._functional.cores import te as te_cores
 from tests.parity import assert_close
@@ -189,11 +190,9 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
 class TestDpaFp8OnGpu:
     @pytest.fixture(autouse=True)
     def _dpa_fp8(self, monkeypatch):
+        # One independent attention per rank (solo groups): no amax reduction.
         monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
-        # These tests run one independent attention per rank (solo groups). The
-        # default world-group amax reduction would make every attention call a
-        # collective over all ranks, so one rank failing an assert hangs the rest.
-        monkeypatch.setenv("JIGSAW_TE_FP8_REDUCE_AMAX", "0")
+        monkeypatch.delenv("JIGSAW_TE_FP8_REDUCE_AMAX", raising=False)
 
     def _pair(self, device, group):
         """An FP8 module and an ``sdpa`` module with identical weights."""
@@ -204,15 +203,15 @@ class TestDpaFp8OnGpu:
         ref.load_state_dict(state)
         return fp8, ref
 
-    def test_wiring(self, device, solo_group, monkeypatch):
-        monkeypatch.delenv("JIGSAW_TE_FP8_REDUCE_AMAX")  # the default; build only
+    def test_wiring(self, device, solo_group):
         model = _build_attn("te", device, solo_group)
         assert (
             model.attn_core.__func__ is attention.DistributedAttention._te_dpa_fp8_core
         )
         assert model._te_fp8_recipe.fp8_dpa is True
-        assert model._te_fp8_reduce_amax is True
-        assert model._te_amax_group is dist.group.WORLD
+        # A layer on one rank has nothing to reduce; TE would read None as world.
+        assert model._te_fp8_reduce_amax is False
+        assert model._te_amax_group is None
         assert not getattr(model._te_fp8_recipe, "fp8_mha", False)
         fixed = te_cores._te_version() >= te_cores._FIXED_S_MIN_TE
         assert model._te_fp8_fixed_s is fixed
@@ -348,3 +347,21 @@ class TestDpaFp8OnGpu:
         with torch.no_grad():
             out = fp8(x)
         assert not out.requires_grad and torch.isfinite(out).all()
+
+
+@pytest.mark.dist(4)
+class TestAmaxGroup:
+    """``dpa_fp8_amax_group`` is the channel group, never the world group."""
+
+    def test_channel_group(self, device):
+        mesh = jigsaw.make_process_mesh({"row": 2, "col": 2}, device_type=device.type)
+        assert te_cores.dpa_fp8_amax_group(mesh["col"]) is mesh["col"]
+
+    def test_single_channel_rank_reduces_nothing(self, device):
+        """Spatial ranks and replicas keep their scales local."""
+        mesh = jigsaw.make_process_mesh(
+            {"dp": 2, "row": 2, "col": 1},
+            model_parallel_axes=("row", "col"),
+            device_type=device.type,
+        )
+        assert te_cores.dpa_fp8_amax_group(mesh["col"]) is None

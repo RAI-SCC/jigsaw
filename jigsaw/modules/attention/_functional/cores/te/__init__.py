@@ -6,8 +6,8 @@ Set ``JIGSAW_TE_CORE=cudnn|flash|cudnn_fp8|dpa_fp8`` to override the choice.
 ``cudnn_fp8`` (:mod:`.cudnn_fp8`) is the cuDNN core with FP8 attention GEMMs, serves
 the ring, Ulysses and plain paths, and is only ever picked this way. ``dpa_fp8`` makes
 the plain (non-ring, non-Ulysses) path call ``te.DotProductAttention`` under FP8
-delayed scaling; see :func:`dpa_fp8_requested`, :func:`dpa_fp8_update_bwd_scales` and
-:func:`dpa_fp8_reduce_amax`.
+delayed scaling; see :func:`dpa_fp8_requested`, :func:`dpa_fp8_update_bwd_scales`,
+:func:`dpa_fp8_reduce_amax` and :func:`dpa_fp8_amax_group`.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from types import ModuleType
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from . import cudnn, cudnn_fp8, flash
 
@@ -104,12 +105,10 @@ def dpa_fp8_update_bwd_scales() -> bool:
 
 
 def dpa_fp8_reduce_amax() -> bool:
-    """Return whether the FP8 attention max-reduces its amax over the world group.
+    """Return whether the FP8 attention max-reduces its amax over the channel group.
 
-    A max over more ranks can only make a scale more conservative, so it is safe
-    numerically and keeps the scales equal on ranks that hold shards of one tensor.
-    The cost is one small all-reduce per layer in the forward and in the backward,
-    and every rank must make the same attention calls or the job hangs. Set
+    See :func:`dpa_fp8_amax_group`. Each attention call then all-reduces in the
+    forward and the backward over the channel group. Set
     ``JIGSAW_TE_FP8_REDUCE_AMAX=0`` to keep the scales local, with no collective.
 
     Returns
@@ -118,6 +117,29 @@ def dpa_fp8_reduce_amax() -> bool:
         ``False`` only if ``JIGSAW_TE_FP8_REDUCE_AMAX`` is ``0``.
     """
     return os.environ.get(_ENV_REDUCE_AMAX, "1") != "0"
+
+
+def dpa_fp8_amax_group(channel_group: dist.ProcessGroup) -> dist.ProcessGroup | None:
+    """Return the group the FP8 attention reduces its amax over, or ``None``.
+
+    The channel ranks hold the heads of the same tokens, which the serial model
+    quantizes with one scale. Spatial ranks and data-parallel replicas hold
+    independent sequence shards or samples, and no FP8 tensor crosses ranks, so
+    their scales stay local. Never the world group: TE reduces every registered
+    amax buffer at each autocast exit, which would hang a forward that only some
+    ranks run.
+
+    Parameters
+    ----------
+    channel_group : dist.ProcessGroup
+        Process group along the channel (head) dimension.
+
+    Returns
+    -------
+    dist.ProcessGroup | None
+        ``channel_group``, or ``None`` if it has one rank (nothing to reduce).
+    """
+    return channel_group if channel_group.size() > 1 else None
 
 
 #: First TE release whose ``CustomRecipe`` reaches DPA's S quantizer
