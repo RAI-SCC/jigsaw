@@ -506,6 +506,10 @@ def _is_sm90() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
 
 
+def _is_hopper() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+
+
 def _run_core(core, device, batch, s_q, s_kv, heads, head_dim, backward=True):
     """One bf16 ``bshd`` forward (and backward) through ``core``, synchronized."""
     q = torch.randn(batch, s_q, heads, head_dim, dtype=torch.bfloat16, device=device)
@@ -539,7 +543,8 @@ class TestTeLimitsOnH100:
     def test_cudnn_head_dim_check_matches_kernel(self, device, head_dim):
         """Head dims the check accepts run; the ones it rejects have no backend.
 
-        136 and 256 pin the sm90 limit: above the pre-Hopper 128, still served.
+        136 and 256 pin the per-architecture limit: served on sm90, rejected by the
+        check on Blackwell, where TE has no fused backward above 128.
         """
         try:
             te_cores.cudnn.check_head_dim(head_dim, device)
@@ -562,7 +567,7 @@ class TestTeLimitsOnH100:
             _run_core(te_cores.flash, device, 2, 128, 128, 4, head_dim)
 
     @pytest.mark.parametrize(
-        "embed_dim,ok", [(48, False), (4 * 136, True), (4 * 264, False)]
+        "embed_dim,ok", [(48, False), (4 * 136, _is_hopper()), (4 * 264, False)]
     )
     def test_distributed_attention_head_dim(self, device, solo_group, embed_dim, ok):
         """Construction applies the real device's limit, no monkeypatching."""
