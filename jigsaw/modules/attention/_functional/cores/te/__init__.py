@@ -12,8 +12,11 @@ delayed scaling; see :func:`dpa_fp8_requested`, :func:`dpa_fp8_update_bwd_scales
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
+import warnings
 from types import ModuleType
+from typing import Any
 
 import torch
 
@@ -115,6 +118,94 @@ def dpa_fp8_reduce_amax() -> bool:
         ``False`` only if ``JIGSAW_TE_FP8_REDUCE_AMAX`` is ``0``.
     """
     return os.environ.get(_ENV_REDUCE_AMAX, "1") != "0"
+
+
+#: First TE release whose ``CustomRecipe`` reaches DPA's S quantizer
+#: (``QuantizerRole(module_type="dpa", tensor_type="s")``); 2.11 has no roles.
+_FIXED_S_MIN_TE = (2, 16)
+#: E4M3's largest value: S's fixed scale, since the kernel quantizes values <= 1.
+_E4M3_MAX = 448.0
+_warned_fixed_s = False
+
+
+def _te_version() -> tuple[int, int]:
+    """Return the installed TE release as ``(major, minor)``; ``(0, 0)`` if unknown."""
+    try:
+        version = importlib.metadata.version("transformer_engine")
+    except importlib.metadata.PackageNotFoundError:
+        return (0, 0)
+    parts = version.split("+")[0].split(".")
+    try:
+        return int(parts[0]), int(parts[1])
+    except (IndexError, ValueError):
+        return (0, 0)
+
+
+def dpa_fp8_recipe(reduce_amax: bool) -> tuple[Any, bool]:
+    """Return the FP8 recipe for ``dpa_fp8`` and whether S's scale is fixed.
+
+    cuDNN quantizes the softmax relative to each row's maximum, so S lies in
+    ``[0, 1]``; TE derives S's delayed scale from the amax of the normalized
+    softmax instead, which saturates diffuse attention (long sequences, QK norm).
+    From TE 2.16 a ``CustomRecipe`` gives S a fixed-scale quantizer at the E4M3
+    maximum and every other tensor TE's delayed scaling. Older TE gets plain
+    ``DelayedScaling`` and a one-time warning. ``CustomRecipe`` is experimental in
+    TE, so its API may change between releases.
+
+    Parameters
+    ----------
+    reduce_amax : bool
+        Whether the delayed-scaling amaxes are max-reduced across ranks.
+
+    Returns
+    -------
+    recipe : Recipe
+        ``CustomRecipe`` or ``DelayedScaling``, with ``fp8_dpa=True``.
+    fixed_s : bool
+        Whether S's scale is fixed at the E4M3 maximum.
+    """
+    global _warned_fixed_s
+    from transformer_engine.common.recipe import DelayedScaling, Format
+
+    if _te_version() >= _FIXED_S_MIN_TE:
+        import transformer_engine_torch as tex
+        from transformer_engine.common.recipe import CustomRecipe
+        from transformer_engine.pytorch.quantization import DelayedScalingRequest
+        from transformer_engine.pytorch.tensor.float8_tensor import Float8Quantizer
+
+        delayed = DelayedScalingRequest(
+            fp8_format=Format.HYBRID, reduce_amax=reduce_amax
+        )
+
+        def qfactory(role: Any) -> Any:
+            if (
+                role is not None
+                and role.module_type == "dpa"
+                and role.tensor_type == "s"
+            ):
+                device = torch.device("cuda", torch.cuda.current_device())
+                return Float8Quantizer(
+                    scale=torch.full((1,), _E4M3_MAX, device=device),
+                    amax=torch.zeros(1, device=device),
+                    fp8_dtype=tex.DType.kFloat8E4M3,
+                )
+            return delayed
+
+        recipe = CustomRecipe(qfactory=qfactory, fp8_format=Format.HYBRID, fp8_dpa=True)
+        return recipe, True
+
+    if not _warned_fixed_s:
+        _warned_fixed_s = True
+        warnings.warn(
+            f"{_ENV_OVERRIDE}=dpa_fp8 on transformer_engine {_te_version()} "
+            f"(< {_FIXED_S_MIN_TE}): S's FP8 scale follows the softmax amax and "
+            "saturates diffuse attention; prefer a newer TE or JIGSAW_TE_CORE=cudnn_fp8.",
+            stacklevel=3,
+        )
+    recipe = DelayedScaling(
+        fp8_format=Format.HYBRID, fp8_dpa=True, reduce_amax=reduce_amax
+    )
+    return recipe, False
 
 
 def select_core(device: torch.device) -> ModuleType:

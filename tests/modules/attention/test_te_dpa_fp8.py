@@ -72,6 +72,26 @@ class TestSelection:
         monkeypatch.setenv("JIGSAW_TE_FP8_REDUCE_AMAX", "0")
         assert not te_cores.dpa_fp8_reduce_amax()
 
+    @pytest.mark.parametrize(
+        "installed,expected",
+        [
+            ("2.16.0+4220403e", (2, 16)),
+            ("2.11.0", (2, 11)),
+            ("3.0", (3, 0)),
+            ("dev", (0, 0)),
+        ],
+    )
+    def test_te_version_parsing(self, monkeypatch, installed, expected):
+        monkeypatch.setattr(te_cores.importlib.metadata, "version", lambda _: installed)
+        assert te_cores._te_version() == expected
+
+    def test_te_version_without_te(self, monkeypatch):
+        def missing(_):
+            raise te_cores.importlib.metadata.PackageNotFoundError
+
+        monkeypatch.setattr(te_cores.importlib.metadata, "version", missing)
+        assert te_cores._te_version() == (0, 0)
+
     def test_select_core_serves_the_head_dim_check(self, monkeypatch):
         monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
         assert te_cores.select_core(CPU) is te_cores.cudnn
@@ -169,9 +189,29 @@ class TestDpaFp8OnGpu:
             model.attn_core.__func__ is attention.DistributedAttention._te_dpa_fp8_core
         )
         assert model._te_fp8_recipe.fp8_dpa is True
-        assert model._te_fp8_recipe.reduce_amax is True
+        assert model._te_fp8_reduce_amax is True
         assert model._te_amax_group is dist.group.WORLD
         assert not getattr(model._te_fp8_recipe, "fp8_mha", False)
+        fixed = te_cores._te_version() >= te_cores._FIXED_S_MIN_TE
+        assert model._te_fp8_fixed_s is fixed
+        assert model._te_fp8_recipe.custom() is fixed
+
+    @pytest.mark.skipif(
+        te_cores._te_version() < te_cores._FIXED_S_MIN_TE,
+        reason="S's scale can only be fixed through CustomRecipe on TE >= 2.16",
+    )
+    def test_s_scale_stays_at_e4m3_max(self, device, solo_group):
+        """TE must use our fixed S quantizer, not derive S's scale from the amax."""
+        from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+            META_S,
+        )
+
+        model = _build_attn("te", device, solo_group).to(torch.bfloat16)
+        for step in range(3):
+            torch.manual_seed(step)
+            model(torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16))
+        s_quantizer = model._te_dpa.quantizers["scaling_fwd"][META_S]
+        assert s_quantizer.scale.item() == 448.0
 
     def test_attn_mask_raises(self, device, solo_group):
         model = _build_attn("te", device, solo_group)
@@ -198,8 +238,17 @@ class TestDpaFp8OnGpu:
         assert _rel(outs[0], outs[1]) < 0.1
         assert _rel(grads[0], grads[1]) < 0.25
 
+    @pytest.mark.xfail(
+        te_cores._te_version() < te_cores._FIXED_S_MIN_TE,
+        reason="TE < 2.16 derives S's scale from the softmax amax: diffuse inputs saturate",
+        strict=True,
+    )
     def test_repeated_calls_stay_close(self, device, solo_group):
-        """The amax history updates between calls; later calls must not drift off."""
+        """The amax history updates between calls; later calls must not drift off.
+
+        The random inputs give diffuse attention, where an amax-derived S scale
+        saturates from the second call on; a fixed S scale keeps every call close.
+        """
         fp8, ref = self._pair(device, solo_group)
         fp8, ref = fp8.to(torch.bfloat16), ref.to(torch.bfloat16)
         for step in range(4):
@@ -230,7 +279,7 @@ class TestDpaFp8OnGpu:
     def test_reduce_amax_off_is_wired(self, device, solo_group, monkeypatch):
         monkeypatch.setenv("JIGSAW_TE_FP8_REDUCE_AMAX", "0")
         model = _build_attn("te", device, solo_group)
-        assert model._te_fp8_recipe.reduce_amax is False
+        assert model._te_fp8_reduce_amax is False
         assert model._te_amax_group is None
 
     def test_update_bwd_scales_off_is_wired(self, device, solo_group, monkeypatch):

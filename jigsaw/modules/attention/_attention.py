@@ -791,10 +791,11 @@ class DistributedAttention(torch.nn.Module):
 
         TE keeps the amax history per module, so every layer has its own scales.
         Delayed scaling writes O and dQ/dK/dV in FP8, which cuDNN also serves on
-        sm90 (current scaling needs sm100). The amax is max-reduced over the world
-        group, which only makes the scales more conservative; every rank must then
-        make the same attention calls (``JIGSAW_TE_FP8_REDUCE_AMAX=0`` keeps the
-        scales local, with no collective).
+        sm90 (current scaling needs sm100). S's scale is fixed at the E4M3 maximum
+        on TE >= 2.16 (see :func:`._functional.cores.te.dpa_fp8_recipe`). The amax
+        is max-reduced over the world group, which only makes the scales more
+        conservative; every rank must then make the same attention calls
+        (``JIGSAW_TE_FP8_REDUCE_AMAX=0`` keeps the scales local, with no collective).
 
         Returns
         -------
@@ -802,10 +803,10 @@ class DistributedAttention(torch.nn.Module):
             :meth:`_te_dpa_fp8_core`.
         """
         import transformer_engine.pytorch as te
-        from transformer_engine.common.recipe import DelayedScaling
 
         reduce_amax = te_core.dpa_fp8_reduce_amax()
-        self._te_fp8_recipe = DelayedScaling(fp8_dpa=True, reduce_amax=reduce_amax)
+        self._te_fp8_recipe, self._te_fp8_fixed_s = te_core.dpa_fp8_recipe(reduce_amax)
+        self._te_fp8_reduce_amax = reduce_amax
         # ``None`` is TE's default (world) group; it also covers an uninitialized run.
         self._te_amax_group = dist.group.WORLD if reduce_amax else None
         self._te_update_bwd_scales = te_core.dpa_fp8_update_bwd_scales()

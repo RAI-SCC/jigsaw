@@ -17,7 +17,11 @@
   overrides the choice of core (`cudnn` on ROCm is untested). `JIGSAW_TE_CORE=dpa_fp8`
   runs the plain path (no ring, no Ulysses) on `te.DotProductAttention` under FP8
   delayed scaling, with per-layer scales kept by TE; it runs on sm90 and sm100 (cuDNN
-  has no FP8 fused attention on sm12x). TE refreshes the backward scales only from its
+  has no FP8 fused attention on sm12x). On TE >= 2.16 the softmax S is quantized
+  with a fixed scale at the E4M3 maximum, through TE's (experimental) `CustomRecipe`:
+  TE's own S scale follows the normalized-softmax amax and saturates diffuse attention
+  (long sequences, QK norm), up to 0.5-0.8 relative error. Older TE keeps TE's S
+  scale and warns once. TE refreshes the backward scales only from its
   Linear-family modules (TE issue #3778), so the attention does it itself after each
   backward; set `JIGSAW_TE_FP8_UPDATE_BWD_SCALES=0` if TE Linear layers in the same
   autocast region, or the training loop, already call
