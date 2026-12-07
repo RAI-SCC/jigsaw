@@ -1,8 +1,9 @@
 """FP8 attention through ``te.DotProductAttention`` (``JIGSAW_TE_CORE=dpa_fp8``).
 
-The selection and rejection tests run anywhere. The numerical tests need an sm90+
-GPU and ``transformer_engine`` (the container); they compare against the ``sdpa``
-backend, so the tolerances are those of 8-bit attention inputs.
+The selection and rejection tests run anywhere. The GPU tests need
+``transformer_engine`` and a GPU whose cuDNN serves FP8 fused attention (sm90 and
+sm100, not sm12x); they skip otherwise. They compare against the ``sdpa`` backend, so
+the tolerances are those of 8-bit attention inputs.
 """
 
 import pytest
@@ -90,8 +91,31 @@ class TestRejections:
         assert not model.te and not hasattr(model, "_te_dpa")
 
 
-def _is_sm90() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
+@pytest.fixture(scope="module")
+def _fp8_dpa_supported():
+    """Skip unless TE's FP8 fused attention runs on this GPU.
+
+    Probes TE directly (no jigsaw code), so a skip means the GPU or the TE build
+    cannot serve FP8 attention, never that jigsaw is broken.
+    """
+    import transformer_engine.pytorch as te
+    from transformer_engine.common.recipe import DelayedScaling
+
+    try:
+        dpa = te.DotProductAttention(
+            2, 128, qkv_format="bshd", attn_mask_type="no_mask"
+        )
+        q = torch.randn(
+            1, 128, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        with te.autocast(
+            enabled=True, recipe=DelayedScaling(fp8_dpa=True, reduce_amax=False)
+        ):
+            out = dpa(q, q, q)
+        out.float().sum().backward()
+        torch.cuda.synchronize()
+    except Exception as err:
+        pytest.skip(f"FP8 fused attention not available here: {type(err).__name__}")
 
 
 def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -100,7 +124,7 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
 
 @pytest.mark.te_required
 @pytest.mark.gpu_required
-@pytest.mark.skipif(not _is_sm90(), reason="needs an sm90+ GPU")
+@pytest.mark.usefixtures("_fp8_dpa_supported")
 class TestDpaFp8OnGpu:
     @pytest.fixture(autouse=True)
     def _dpa_fp8(self, monkeypatch):
