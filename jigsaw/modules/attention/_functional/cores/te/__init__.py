@@ -4,7 +4,7 @@
 sm80-89; see :func:`select_core`. Both implement the core contract in :mod:`..`.
 Set ``JIGSAW_TE_CORE=cudnn|flash|dpa_fp8`` to override the choice; ``dpa_fp8`` makes
 the plain (non-ring, non-Ulysses) path call ``te.DotProductAttention`` under FP8
-delayed scaling; see :func:`dpa_fp8_requested`.
+delayed scaling; see :func:`dpa_fp8_requested` and :func:`dpa_fp8_update_bwd_scales`.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ TE_CORE_AVAILABLE = CUDNN_CORE_AVAILABLE or FLASH_CORE_AVAILABLE
 
 _ENV_OVERRIDE = "JIGSAW_TE_CORE"
 _DPA_FP8 = "dpa_fp8"
+_ENV_UPDATE_BWD = "JIGSAW_TE_FP8_UPDATE_BWD_SCALES"
 _CORES: dict[str, ModuleType] = {"cudnn": cudnn, "flash": flash}
 
 #: First SM major version that gets the cuDNN core (9 = Hopper and newer).
@@ -50,6 +51,23 @@ def dpa_fp8_requested() -> bool:
         ``te.autocast`` with a delayed-scaling recipe.
     """
     return os.environ.get(_ENV_OVERRIDE) == _DPA_FP8
+
+
+def dpa_fp8_update_bwd_scales() -> bool:
+    """Return whether the FP8 attention refreshes TE's backward scales itself.
+
+    ``te.DotProductAttention`` alone in an autocast region never updates them
+    (TE issue #3778), so the default is on. Set ``JIGSAW_TE_FP8_UPDATE_BWD_SCALES=0``
+    when TE Linear-family modules share the region and do it, or when the training
+    loop calls ``FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)``
+    once per step; a second update would roll the amax history twice.
+
+    Returns
+    -------
+    bool
+        ``False`` only if ``JIGSAW_TE_FP8_UPDATE_BWD_SCALES`` is ``0``.
+    """
+    return os.environ.get(_ENV_UPDATE_BWD, "1") != "0"
 
 
 def select_core(device: torch.device) -> ModuleType:

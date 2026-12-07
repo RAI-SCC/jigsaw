@@ -58,6 +58,14 @@ class TestSelection:
         monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
         assert te_cores.dpa_fp8_requested()
 
+    def test_update_bwd_scales_switch(self, monkeypatch):
+        monkeypatch.delenv("JIGSAW_TE_FP8_UPDATE_BWD_SCALES", raising=False)
+        assert te_cores.dpa_fp8_update_bwd_scales()
+        monkeypatch.setenv("JIGSAW_TE_FP8_UPDATE_BWD_SCALES", "1")
+        assert te_cores.dpa_fp8_update_bwd_scales()
+        monkeypatch.setenv("JIGSAW_TE_FP8_UPDATE_BWD_SCALES", "0")
+        assert not te_cores.dpa_fp8_update_bwd_scales()
+
     def test_select_core_serves_the_head_dim_check(self, monkeypatch):
         monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
         assert te_cores.select_core(CPU) is te_cores.cudnn
@@ -116,6 +124,10 @@ def _fp8_dpa_supported():
         torch.cuda.synchronize()
     except Exception as err:
         pytest.skip(f"FP8 fused attention not available here: {type(err).__name__}")
+
+
+def _rel_norm(a: torch.Tensor, b: torch.Tensor) -> float:
+    return (a.float().norm() / b.float().norm()).item()
 
 
 def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -180,6 +192,30 @@ class TestDpaFp8OnGpu:
             torch.manual_seed(step)
             x = torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16)
             assert _rel(fp8(x), ref(x)) < 0.1, f"step {step}"
+
+    def test_small_cotangent_keeps_input_grad(self, device, solo_group):
+        """TE issue #3778: with a tiny cotangent the backward scales must update.
+
+        Step 0 runs with TE's initial backward scale (1.0) and may lose the whole
+        gradient; from step 1 on the input gradient must track ``sdpa``.
+        """
+        fp8, ref = self._pair(device, solo_group)
+        assert fp8._te_update_bwd_scales
+        fp8, ref = fp8.to(torch.bfloat16), ref.to(torch.bfloat16)
+        for step in range(4):
+            torch.manual_seed(step)
+            x = torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16)
+            x1, x2 = x.clone().requires_grad_(), x.clone().requires_grad_()
+            y1, y2 = fp8(x1), ref(x2)
+            g = torch.randn_like(y1) * 1e-5
+            y1.backward(g)
+            y2.backward(g)
+            if step > 0:
+                assert 0.9 < _rel_norm(x1.grad, x2.grad) < 1.1, f"step {step}"
+
+    def test_update_bwd_scales_off_is_wired(self, device, solo_group, monkeypatch):
+        monkeypatch.setenv("JIGSAW_TE_FP8_UPDATE_BWD_SCALES", "0")
+        assert not _build_attn("te", device, solo_group)._te_update_bwd_scales
 
     def test_no_grad_forward(self, device, solo_group):
         fp8, _ = self._pair(device, solo_group)

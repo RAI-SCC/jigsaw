@@ -16,7 +16,12 @@
   neither importable it warns and falls back to `sdpa`. `JIGSAW_TE_CORE=cudnn|flash`
   overrides the choice of core (`cudnn` on ROCm is untested). `JIGSAW_TE_CORE=dpa_fp8`
   runs the plain path (no ring, no Ulysses) on `te.DotProductAttention` under FP8
-  delayed scaling, with per-layer scales kept by TE; it works on sm90.
+  delayed scaling, with per-layer scales kept by TE; it runs on sm90 and sm100 (cuDNN
+  has no FP8 fused attention on sm12x). TE refreshes the backward scales only from its
+  Linear-family modules (TE issue #3778), so the attention does it itself after each
+  backward; set `JIGSAW_TE_FP8_UPDATE_BWD_SCALES=0` if TE Linear layers in the same
+  autocast region, or the training loop, already call
+  `FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)` once per step.
 
 ## Sequence parallelism: ring vs. Ulysses
 
