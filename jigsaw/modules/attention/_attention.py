@@ -461,7 +461,8 @@ class DistributedAttention(torch.nn.Module):
         if self.te and te_core.dpa_fp8_requested() and (ring or ulysses):
             raise ValueError(
                 "JIGSAW_TE_CORE=dpa_fp8 only serves the plain attention path; "
-                "ring and ulysses need a core that returns the softmax LSE."
+                "ring and ulysses need a core that returns the softmax LSE, such as "
+                "JIGSAW_TE_CORE=cudnn_fp8."
             )
         # ``_te_bshd``: the plain TE core returns heads already folded.
         self._bshd_qkv = self.te or self.ulysses

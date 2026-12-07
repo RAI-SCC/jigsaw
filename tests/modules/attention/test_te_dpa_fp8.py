@@ -76,11 +76,12 @@ class TestSelection:
         monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
         assert te_cores.select_core(CPU) is te_cores.cudnn
 
-    def test_unknown_override_lists_dpa_fp8_only(self, monkeypatch):
+    def test_unknown_override_lists_every_core(self, monkeypatch):
         monkeypatch.setenv("JIGSAW_TE_CORE", "nonsense")
         with pytest.raises(ValueError, match="dpa_fp8") as err:
             te_cores.select_core(CPU)
-        assert "cudnn_fp8" not in str(err.value)
+        for name in ("cudnn", "flash", "cudnn_fp8", "dpa_fp8"):
+            assert name in str(err.value)
 
     def test_default_selection_never_picks_dpa_fp8(self, monkeypatch):
         monkeypatch.delenv("JIGSAW_TE_CORE", raising=False)

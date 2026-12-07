@@ -25,6 +25,12 @@
   The amax is max-reduced over the world group (one small all-reduce per layer in the
   forward and backward; every rank must make the same attention calls). Set
   `JIGSAW_TE_FP8_REDUCE_AMAX=0` to keep the scales local.
+  For ring and Ulysses attention use `JIGSAW_TE_CORE=cudnn_fp8` instead: the cuDNN
+  core with FP8 attention GEMMs, which returns the softmax LSE the ring merges with.
+  Q/K/V/O/dO/dQKV use current scaling (no state), S is fixed at the E4M3 maximum, and
+  dP follows the largest amax of the last 16 backward calls
+  (`JIGSAW_TE_FP8_DP_HISTORY`); `JIGSAW_TE_FP8_FORMAT=e4m3` makes the gradients E4M3
+  too. Both FP8 paths need an sm90 or sm100 GPU.
 
 ## Sequence parallelism: ring vs. Ulysses
 
