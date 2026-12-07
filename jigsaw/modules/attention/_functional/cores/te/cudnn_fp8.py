@@ -199,8 +199,26 @@ def _cs_quantizer(dtype: Any, device: torch.device) -> Any:
 
 
 def _dequant(t: Any, like: torch.Tensor) -> torch.Tensor:
-    """Return a kernel output as a plain tensor of ``like``'s dtype and shape."""
-    if hasattr(t, "dequantize"):
+    """Return a kernel output as a plain tensor of ``like``'s dtype and shape.
+
+    TE returns either its own quantized tensor, which carries its scale, or a plain
+    tensor already in the 16-bit output dtype. ``hasattr(t, "dequantize")`` cannot tell
+    them apart: every ``torch.Tensor`` has PyTorch's own ``dequantize()``, which takes
+    no ``dtype``.
+
+    Raises
+    ------
+    TypeError
+        If a plain tensor comes back in another dtype, e.g. raw FP8 data whose scale
+        would be lost.
+    """
+    if type(t) is torch.Tensor:
+        if t.dtype != like.dtype:
+            raise TypeError(
+                f"cudnn_fp8: TE returned a plain {t.dtype} tensor where "
+                f"{like.dtype} was expected."
+            )
+    else:
         t = t.dequantize(dtype=like.dtype)
     out: torch.Tensor = t.view(like.shape)
     return out

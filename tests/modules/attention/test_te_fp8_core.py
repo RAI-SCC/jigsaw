@@ -127,6 +127,32 @@ class TestNumerics:
         assert out.shape == q.shape and lse.shape == (self.B, self.H, self.S)
 
 
+class TestDequant:
+    """TE's outputs: plain 16-bit tensors pass through, quantized ones dequantize."""
+
+    def test_plain_tensor_passes_through(self):
+        like = torch.zeros(2, 3, dtype=torch.bfloat16)
+        t = torch.ones(6, dtype=torch.bfloat16)
+        out = fp8._dequant(t, like)
+        assert out.shape == like.shape and out.dtype == like.dtype
+
+    def test_plain_tensor_in_another_dtype_raises(self):
+        like = torch.zeros(2, 3, dtype=torch.bfloat16)
+        with pytest.raises(TypeError, match="plain"):
+            fp8._dequant(torch.ones(6, dtype=torch.float32), like)
+
+    def test_quantized_output_is_dequantized_to_the_target_dtype(self):
+        class _Quantized:
+            def dequantize(self, *, dtype):
+                self.asked = dtype
+                return torch.ones(6, dtype=dtype)
+
+        like = torch.zeros(2, 3, dtype=torch.bfloat16)
+        q = _Quantized()
+        out = fp8._dequant(q, like)
+        assert q.asked is torch.bfloat16 and out.shape == like.shape
+
+
 class TestDpState:
     """dP's delayed scale: window max with one bit of headroom, no TE needed."""
 
