@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from jigsaw.modules.attention import _attention as attention
 from jigsaw.modules.attention._functional.cores import te as te_cores
+from tests.parity import assert_close
 
 CPU = torch.device("cpu")
 
@@ -92,9 +93,30 @@ class TestSelection:
         monkeypatch.setattr(te_cores.importlib.metadata, "version", missing)
         assert te_cores._te_version() == (0, 0)
 
-    def test_select_core_serves_the_head_dim_check(self, monkeypatch):
+    def test_select_core_refuses_dpa_fp8(self, monkeypatch):
+        """No core module runs dpa_fp8; returning one would silently run it in bf16."""
         monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
-        assert te_cores.select_core(CPU) is te_cores.cudnn
+        with pytest.raises(ValueError, match="dpa_fp8 only serves the plain"):
+            te_cores.select_core(CPU)
+
+    def test_head_dim_check_uses_cudnn_limits(self, monkeypatch):
+        monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
+        te_cores.check_head_dim(64, CPU)
+        with pytest.raises(ValueError, match="cuDNN core"):
+            te_cores.check_head_dim(60, CPU)
+
+    def test_ring_config_refuses_dpa_fp8(self, monkeypatch):
+        """A TE ring config would run the bf16 cuDNN core under dpa_fp8."""
+        from jigsaw.modules.attention import _config as attention_config
+
+        monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
+        monkeypatch.setattr(te_cores, "TE_CORE_AVAILABLE", True)
+        for select in (
+            attention_config._select_attn_core_forward_fn,
+            attention_config._select_attn_core_backward_fn,
+        ):
+            with pytest.raises(ValueError, match="dpa_fp8 only serves the plain"):
+                select(CPU, attention_config.AttnBackend.TE)
 
     def test_unknown_override_lists_every_core(self, monkeypatch):
         monkeypatch.setenv("JIGSAW_TE_CORE", "nonsense")
@@ -212,6 +234,39 @@ class TestDpaFp8OnGpu:
             model(torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16))
         s_quantizer = model._te_dpa.quantizers["scaling_fwd"][META_S]
         assert s_quantizer.scale.item() == 448.0
+
+    def test_attention_runs_fp8(self, device, solo_group):
+        """The non-distributed ``Attention`` runs the same FP8 core, not bf16 cuDNN."""
+        dist_model = _build_attn("te", device, solo_group)
+        model = attention.Attention(
+            in_dim=256,
+            embed_dim=256,
+            out_dim=256,
+            heads=2,
+            device=device,
+            attn_backend="te",
+        )
+        assert (
+            model.attn_core.__func__ is attention.DistributedAttention._te_dpa_fp8_core
+        )
+        assert not hasattr(model, "te_core")
+
+        with torch.no_grad():
+            model.qkv.weight.copy_(dist_model.qkv.weight)
+            model.head_concat.weight.copy_(dist_model.head_concat.weight)
+            model.head_concat.bias.copy_(dist_model.head_concat.bias)
+        dist_model, model = dist_model.to(torch.bfloat16), model.to(torch.bfloat16)
+        x = torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16)
+        # Both start from fresh FP8 state, so the first call matches.
+        assert_close(
+            "Attention vs DistributedAttention (dpa_fp8)",
+            model(x),
+            dist_model(x),
+            atol=1e-3,
+            rtol=1e-2,
+            device=device,
+            group=solo_group,
+        )
 
     def test_attn_mask_raises(self, device, solo_group):
         model = _build_attn("te", device, solo_group)

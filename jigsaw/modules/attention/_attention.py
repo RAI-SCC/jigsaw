@@ -304,6 +304,29 @@ class _TECoreHost(Protocol):
     te_core: ModuleType
 
 
+class _TEFp8Host(Protocol):
+    """Attributes the ``dpa_fp8`` builder and core use, shared the same way."""
+
+    heads: int
+    scale: float
+    dropout_p: float
+    _te_fp8_recipe: Any
+    _te_fp8_fixed_s: bool
+    _te_fp8_reduce_amax: bool
+    _te_amax_group: dist.ProcessGroup | None
+    _te_update_bwd_scales: bool
+    _te_dpa: torch.nn.Module
+
+    def _te_dpa_fp8_core(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        **kwargs: torch.Tensor,
+    ) -> torch.Tensor: ...
+
+
 class DistributedAttention(torch.nn.Module):
     """Distributed multi-head attention, parallelized over ``spatial_group``.
 
@@ -473,9 +496,7 @@ class DistributedAttention(torch.nn.Module):
         if embed_dim % heads != 0:
             raise ValueError("embed_dim is not divisible by heads")
         if self.te:
-            te_core.select_core(self.device).check_head_dim(
-                embed_dim // heads, self.device
-            )
+            te_core.check_head_dim(embed_dim // heads, self.device)
 
         self.heads = heads // self.channel_group.size()
         self.scale = (embed_dim // heads) ** -0.5
@@ -654,7 +675,9 @@ class DistributedAttention(torch.nn.Module):
         match self.attn_backend:
             case AttnBackend.TE:
                 if te_core.dpa_fp8_requested():
-                    return self._build_te_dpa_fp8()
+                    return self._build_te_dpa_fp8(
+                        self.embed_dim // (self.heads * self.channel_group.size())
+                    )
                 # Resolved once here so nothing branches per call; see
                 # `_functional.cores.te.select_core`.
                 self.te_core = te_core.select_core(self.device)
@@ -786,7 +809,9 @@ class DistributedAttention(torch.nn.Module):
         )
         return cast(torch.Tensor, out)
 
-    def _build_te_dpa_fp8(self) -> Callable[..., torch.Tensor]:
+    def _build_te_dpa_fp8(
+        self: _TEFp8Host, head_dim: int
+    ) -> Callable[..., torch.Tensor]:
         """Build ``te.DotProductAttention`` with an FP8 delayed-scaling recipe.
 
         TE keeps the amax history per module, so every layer has its own scales.
@@ -796,6 +821,13 @@ class DistributedAttention(torch.nn.Module):
         is max-reduced over the world group, which only makes the scales more
         conservative; every rank must then make the same attention calls
         (``JIGSAW_TE_FP8_REDUCE_AMAX=0`` keeps the scales local, with no collective).
+        :class:`Attention` shares this builder, so it reads only ``heads``,
+        ``dropout_p`` and ``scale`` from the module.
+
+        Parameters
+        ----------
+        head_dim : int
+            Per-head embedding dimension.
 
         Returns
         -------
@@ -812,7 +844,7 @@ class DistributedAttention(torch.nn.Module):
         self._te_update_bwd_scales = te_core.dpa_fp8_update_bwd_scales()
         self._te_dpa = te.DotProductAttention(
             self.heads,
-            self.embed_dim // (self.heads * self.channel_group.size()),
+            head_dim,
             attention_dropout=self.dropout_p,
             qkv_format="bshd",
             attn_mask_type="no_mask",
@@ -821,7 +853,7 @@ class DistributedAttention(torch.nn.Module):
         return self._te_dpa_fp8_core
 
     def _te_dpa_fp8_core(
-        self,
+        self: _TEFp8Host,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -1268,7 +1300,9 @@ class Attention(torch.nn.Module):
         Whether the output projection has a bias.
     attn_backend : AttnBackend | str
         Attention core, ``"sdpa"`` (default) or ``"te"``. ``"te"`` falls back
-        to ``"sdpa"`` with a warning if no TE core is importable.
+        to ``"sdpa"`` with a warning if no TE core is importable, and runs FP8
+        ``te.DotProductAttention`` under ``JIGSAW_TE_CORE=dpa_fp8``, as
+        :class:`DistributedAttention` does.
     """
 
     def __init__(
@@ -1314,7 +1348,10 @@ class Attention(torch.nn.Module):
         if self.attn_backend == AttnBackend.MATH:
             raise ValueError("Attention supports attn_backend 'sdpa' or 'te' only")
         self.te = self.attn_backend == AttnBackend.TE
-        if self.te:
+        if self.te and te_core.dpa_fp8_requested():
+            te_core.check_head_dim(self.head_dim, torch.device(device or "cuda"))
+            self.attn_core = self._build_te_dpa_fp8(self.head_dim)
+        elif self.te:
             self.te_core = te_core.select_core(torch.device(device or "cuda"))
             self.attn_core = self._transformer_attn_core
         else:
@@ -1388,8 +1425,18 @@ class Attention(torch.nn.Module):
 
         return out
 
-    # Same TE core as the distributed module: bshd in, ``[b, s, h * d]`` out.
+    # Set by ``_build_te_dpa_fp8`` under ``JIGSAW_TE_CORE=dpa_fp8``.
+    _te_fp8_recipe: Any
+    _te_fp8_fixed_s: bool
+    _te_fp8_reduce_amax: bool
+    _te_amax_group: dist.ProcessGroup | None
+    _te_update_bwd_scales: bool
+    _te_dpa: torch.nn.Module
+
+    # Same TE cores as the distributed module: bshd in, ``[b, s, h * d]`` out.
     _transformer_attn_core = DistributedAttention._transformer_attn_core
+    _build_te_dpa_fp8 = DistributedAttention._build_te_dpa_fp8
+    _te_dpa_fp8_core = DistributedAttention._te_dpa_fp8_core
 
     def forward(
         self, x: torch.Tensor, attn_mask: torch.Tensor | None = None

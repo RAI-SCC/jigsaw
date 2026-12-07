@@ -208,6 +208,30 @@ def dpa_fp8_recipe(reduce_amax: bool) -> tuple[Any, bool]:
     return recipe, False
 
 
+def check_head_dim(head_dim: int, device: torch.device) -> None:
+    """Check the TE core picked for ``device`` can serve ``head_dim``.
+
+    ``dpa_fp8`` runs TE's cuDNN kernels through ``te.DotProductAttention``, so it
+    gets the :mod:`.cudnn` limits.
+
+    Parameters
+    ----------
+    head_dim : int
+        Per-head embedding dimension.
+    device : torch.device
+        Device the attention runs on.
+
+    Raises
+    ------
+    ValueError
+        If the core cannot serve ``head_dim``, or ``JIGSAW_TE_CORE`` names no core.
+    RuntimeError
+        If no suitable core is importable.
+    """
+    core = cudnn if dpa_fp8_requested() else select_core(device)
+    core.check_head_dim(head_dim, device)
+
+
 def select_core(device: torch.device) -> ModuleType:
     """Pick the TE core for ``device``: :mod:`.cudnn` on sm90+, :mod:`.flash` below.
 
@@ -228,15 +252,18 @@ def select_core(device: torch.device) -> ModuleType:
     Raises
     ------
     ValueError
-        If ``JIGSAW_TE_CORE`` names no core.
+        If ``JIGSAW_TE_CORE`` names no core, or is ``dpa_fp8``, which has no core
+        module: returning one would run that core instead of FP8.
     RuntimeError
         If no suitable core is importable.
     """
     override = os.environ.get(_ENV_OVERRIDE)
     if override == _DPA_FP8:
-        # te.DotProductAttention runs TE's cuDNN kernels; this module only serves
-        # the head-dim check.
-        return cudnn
+        raise ValueError(
+            f"{_ENV_OVERRIDE}=dpa_fp8 only serves the plain attention path of "
+            "DistributedAttention and Attention; the ring and Ulysses cores need "
+            f"the softmax LSE, such as {_ENV_OVERRIDE}=cudnn_fp8."
+        )
     if override is not None:
         if override not in _CORES:
             raise ValueError(
