@@ -41,7 +41,8 @@ except Exception:  # pragma: no cover - TE not installed (no container)
 _LAYOUT = "bshd_bshd_bshd"
 
 #: cuDNN's fused kernels need a head dim that is a multiple of 8, up to 256 on
-#: sm90+ and up to 128 below.
+#: sm90 and up to 128 elsewhere: TE has no fused backward above 128 on other
+#: architectures, Blackwell included.
 _HEAD_DIM_MULTIPLE = 8
 
 
@@ -63,7 +64,7 @@ def check_head_dim(head_dim: int, device: torch.device) -> None:
     ValueError
         If ``head_dim`` is not a multiple of 8 or exceeds this GPU's limit.
     """
-    sm90 = device.type != "cuda" or torch.cuda.get_device_capability(device)[0] >= 9
+    sm90 = device.type != "cuda" or torch.cuda.get_device_capability(device)[0] == 9
     max_head_dim = 256 if sm90 else 128
     if head_dim % _HEAD_DIM_MULTIPLE != 0 or head_dim > max_head_dim:
         raise ValueError(
