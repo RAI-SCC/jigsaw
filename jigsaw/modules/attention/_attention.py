@@ -819,7 +819,7 @@ class DistributedAttention(torch.nn.Module):
             raise ValueError("JIGSAW_TE_CORE=dpa_fp8 does not support attn_mask.")
 
         def attn(qc: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor) -> torch.Tensor:
-            with te.fp8_autocast(enabled=True, fp8_recipe=self._te_fp8_recipe):
+            with te.autocast(enabled=True, recipe=self._te_fp8_recipe):
                 return cast(torch.Tensor, self._te_dpa(qc, kc, vc))
 
         out = _TEDotProductAttentionFP8.apply(

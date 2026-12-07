@@ -47,7 +47,7 @@ def dpa_fp8_requested() -> bool:
     -------
     bool
         Whether the plain TE path uses ``te.DotProductAttention`` under
-        ``fp8_autocast`` with a delayed-scaling recipe.
+        ``te.autocast`` with a delayed-scaling recipe.
     """
     return os.environ.get(_ENV_OVERRIDE) == _DPA_FP8
 

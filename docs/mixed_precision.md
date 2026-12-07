@@ -27,5 +27,5 @@ descend into automatically, so each opts in by hand. Behavior:
 Only `float16` and `bfloat16` are autocast dtypes. `float64` params work for the matmul,
 conv and norm layers but not attention (it force-casts q/k/v). FP8 is only available for attention: with `attn_backend="te"` and
 `JIGSAW_TE_CORE=dpa_fp8`, `DistributedAttention` runs `te.DotProductAttention` under
-FP8 delayed scaling (`fp8_dpa=True`). TransformerEngine's `fp8_autocast` has no effect
+FP8 delayed scaling (`fp8_dpa=True`). TransformerEngine's `te.autocast` has no effect
 on any other _jigsaw_ layer.
