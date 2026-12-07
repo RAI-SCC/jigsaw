@@ -150,7 +150,6 @@ def _fp8_dtypes() -> tuple[Any, Any]:
     ``e4m3``: E4M3 for the gradients too.
     """
     fmt = os.environ.get("JIGSAW_TE_FP8_FORMAT", "hybrid")
-    print(f'I')
     if fmt == "hybrid":
         return tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2
     if fmt == "e4m3":
