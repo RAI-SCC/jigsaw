@@ -4,7 +4,8 @@
 sm80-89; see :func:`select_core`. Both implement the core contract in :mod:`..`.
 Set ``JIGSAW_TE_CORE=cudnn|flash|dpa_fp8`` to override the choice; ``dpa_fp8`` makes
 the plain (non-ring, non-Ulysses) path call ``te.DotProductAttention`` under FP8
-delayed scaling; see :func:`dpa_fp8_requested` and :func:`dpa_fp8_update_bwd_scales`.
+delayed scaling; see :func:`dpa_fp8_requested`, :func:`dpa_fp8_update_bwd_scales` and
+:func:`dpa_fp8_reduce_amax`.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ TE_CORE_AVAILABLE = CUDNN_CORE_AVAILABLE or FLASH_CORE_AVAILABLE
 _ENV_OVERRIDE = "JIGSAW_TE_CORE"
 _DPA_FP8 = "dpa_fp8"
 _ENV_UPDATE_BWD = "JIGSAW_TE_FP8_UPDATE_BWD_SCALES"
+_ENV_REDUCE_AMAX = "JIGSAW_TE_FP8_REDUCE_AMAX"
 _CORES: dict[str, ModuleType] = {"cudnn": cudnn, "flash": flash}
 
 #: First SM major version that gets the cuDNN core (9 = Hopper and newer).
@@ -68,6 +70,23 @@ def dpa_fp8_update_bwd_scales() -> bool:
         ``False`` only if ``JIGSAW_TE_FP8_UPDATE_BWD_SCALES`` is ``0``.
     """
     return os.environ.get(_ENV_UPDATE_BWD, "1") != "0"
+
+
+def dpa_fp8_reduce_amax() -> bool:
+    """Return whether the FP8 attention max-reduces its amax over the world group.
+
+    A max over more ranks can only make a scale more conservative, so it is safe
+    numerically and keeps the scales equal on ranks that hold shards of one tensor.
+    The cost is one small all-reduce per layer in the forward and in the backward,
+    and every rank must make the same attention calls or the job hangs. Set
+    ``JIGSAW_TE_FP8_REDUCE_AMAX=0`` to keep the scales local, with no collective.
+
+    Returns
+    -------
+    bool
+        ``False`` only if ``JIGSAW_TE_FP8_REDUCE_AMAX`` is ``0``.
+    """
+    return os.environ.get(_ENV_REDUCE_AMAX, "1") != "0"
 
 
 def select_core(device: torch.device) -> ModuleType:

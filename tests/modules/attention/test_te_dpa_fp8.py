@@ -66,6 +66,12 @@ class TestSelection:
         monkeypatch.setenv("JIGSAW_TE_FP8_UPDATE_BWD_SCALES", "0")
         assert not te_cores.dpa_fp8_update_bwd_scales()
 
+    def test_reduce_amax_switch(self, monkeypatch):
+        monkeypatch.delenv("JIGSAW_TE_FP8_REDUCE_AMAX", raising=False)
+        assert te_cores.dpa_fp8_reduce_amax()
+        monkeypatch.setenv("JIGSAW_TE_FP8_REDUCE_AMAX", "0")
+        assert not te_cores.dpa_fp8_reduce_amax()
+
     def test_select_core_serves_the_head_dim_check(self, monkeypatch):
         monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
         assert te_cores.select_core(CPU) is te_cores.cudnn
@@ -157,6 +163,8 @@ class TestDpaFp8OnGpu:
             model.attn_core.__func__ is attention.DistributedAttention._te_dpa_fp8_core
         )
         assert model._te_fp8_recipe.fp8_dpa is True
+        assert model._te_fp8_recipe.reduce_amax is True
+        assert model._te_amax_group is dist.group.WORLD
         assert not getattr(model._te_fp8_recipe, "fp8_mha", False)
 
     def test_attn_mask_raises(self, device, solo_group):
@@ -212,6 +220,12 @@ class TestDpaFp8OnGpu:
             y2.backward(g)
             if step > 0:
                 assert 0.9 < _rel_norm(x1.grad, x2.grad) < 1.1, f"step {step}"
+
+    def test_reduce_amax_off_is_wired(self, device, solo_group, monkeypatch):
+        monkeypatch.setenv("JIGSAW_TE_FP8_REDUCE_AMAX", "0")
+        model = _build_attn("te", device, solo_group)
+        assert model._te_fp8_recipe.reduce_amax is False
+        assert model._te_amax_group is None
 
     def test_update_bwd_scales_off_is_wired(self, device, solo_group, monkeypatch):
         monkeypatch.setenv("JIGSAW_TE_FP8_UPDATE_BWD_SCALES", "0")

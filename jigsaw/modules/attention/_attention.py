@@ -790,8 +790,10 @@ class DistributedAttention(torch.nn.Module):
 
         TE keeps the amax history per module, so every layer has its own scales.
         Delayed scaling writes O and dQ/dK/dV in FP8, which cuDNN also serves on
-        sm90 (current scaling needs sm100). ``reduce_amax=False`` keeps the scales
-        local: no collective per call.
+        sm90 (current scaling needs sm100). The amax is max-reduced over the world
+        group, which only makes the scales more conservative; every rank must then
+        make the same attention calls (``JIGSAW_TE_FP8_REDUCE_AMAX=0`` keeps the
+        scales local, with no collective).
 
         Returns
         -------
@@ -801,7 +803,10 @@ class DistributedAttention(torch.nn.Module):
         import transformer_engine.pytorch as te
         from transformer_engine.common.recipe import DelayedScaling
 
-        self._te_fp8_recipe = DelayedScaling(fp8_dpa=True, reduce_amax=False)
+        reduce_amax = te_core.dpa_fp8_reduce_amax()
+        self._te_fp8_recipe = DelayedScaling(fp8_dpa=True, reduce_amax=reduce_amax)
+        # ``None`` is TE's default (world) group; it also covers an uninitialized run.
+        self._te_amax_group = dist.group.WORLD if reduce_amax else None
         self._te_update_bwd_scales = te_core.dpa_fp8_update_bwd_scales()
         self._te_dpa = te.DotProductAttention(
             self.heads,
@@ -847,7 +852,11 @@ class DistributedAttention(torch.nn.Module):
             raise ValueError("JIGSAW_TE_CORE=dpa_fp8 does not support attn_mask.")
 
         def attn(qc: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor) -> torch.Tensor:
-            with te.autocast(enabled=True, recipe=self._te_fp8_recipe):
+            with te.autocast(
+                enabled=True,
+                recipe=self._te_fp8_recipe,
+                amax_reduction_group=self._te_amax_group,
+            ):
                 return cast(torch.Tensor, self._te_dpa(qc, kc, vc))
 
         out = _TEDotProductAttentionFP8.apply(

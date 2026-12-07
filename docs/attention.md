@@ -22,6 +22,9 @@
   backward; set `JIGSAW_TE_FP8_UPDATE_BWD_SCALES=0` if TE Linear layers in the same
   autocast region, or the training loop, already call
   `FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)` once per step.
+  The amax is max-reduced over the world group (one small all-reduce per layer in the
+  forward and backward; every rank must make the same attention calls). Set
+  `JIGSAW_TE_FP8_REDUCE_AMAX=0` to keep the scales local.
 
 ## Sequence parallelism: ring vs. Ulysses
 
