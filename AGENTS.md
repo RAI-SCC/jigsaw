@@ -72,6 +72,13 @@ mpirun -n 4 .venv/bin/python -m pytest <test_id> --device cpu \
 Compare which ranks sit in a collective and which wait in `handle.wait()`. Check
 `pgrep -fa "[m]pirun"` for leftover jobs before rerunning.
 
+`tests/conftest.py` shares every test phase's outcome across ranks (`tests/rank_sync.py`):
+a failure on one rank fails the test on all ranks, rank 0 prints each failing rank's
+text, and ranks that stay stuck for `--rank-sync-timeout` seconds (default 300) abort
+the job and name the test. `--no-rank-sync` turns it off. It cannot replace
+`all_ranks_ok` inside a test: a rank that raises between collectives still leaves the
+others waiting, and the abort is the fallback.
+
 The pre-commit hooks run ruff, mypy, numpydoc, codespell and others on every commit,
 and the full test suite on push. Do not skip or bypass them (`--no-verify`, `SKIP=`);
 fix the failure instead.

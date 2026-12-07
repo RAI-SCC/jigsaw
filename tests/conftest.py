@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from tests import rank_sync
 from tests.process_mesh import *
 from tests.process_mesh import _requested_mesh_axes
 
@@ -41,6 +42,21 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         default=False,
         help="Also run tests marked slow (the full run that gates a release)",
+    )
+
+    parser.addoption(
+        "--rank-sync-timeout",
+        type=float,
+        default=300.0,
+        help="Seconds the ranks wait for each other at the end of every test phase "
+        "before the job is aborted (0 waits forever)",
+    )
+
+    parser.addoption(
+        "--no-rank-sync",
+        action="store_true",
+        default=False,
+        help="Do not share the outcome of each test across ranks",
     )
 
     parser.addoption(
@@ -127,6 +143,35 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     if axes is not None and math.prod(axes.values()) != mpi_size:
         pytest.skip(
             f"mesh {axes} needs {math.prod(axes.values())} ranks, running on {mpi_size}"
+        )
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo) -> Any:
+    """Share the outcome of every test phase across ranks.
+
+    A failure on one rank otherwise leaves the others in the next collective, which
+    hangs the job; see :mod:`tests.rank_sync`.
+
+    Parameters
+    ----------
+    item : pytest.Item
+        Test item being reported.
+    call : pytest.CallInfo
+        Result of the phase that just ran.
+
+    Yields
+    ------
+    Any
+        Control to pytest, which builds the report.
+    """
+    outcome = yield
+    if mpi_size > 1 and not item.config.getoption("--no-rank-sync"):
+        rank_sync.sync_report(
+            comm,
+            item.nodeid,
+            outcome.get_result(),
+            item.config.getoption("--rank-sync-timeout"),
         )
 
 
