@@ -36,7 +36,9 @@ def _contiguous(t: torch.Tensor | None) -> torch.Tensor | None:
     return None if t is None else t.contiguous()
 
 
-def _sum_to_size(t: torch.Tensor, shape: torch.Size, dtype: torch.dtype) -> torch.Tensor:
+def _sum_to_size(
+    t: torch.Tensor, shape: torch.Size, dtype: torch.dtype
+) -> torch.Tensor:
     """``t.sum_to_size(shape)``, accumulated in and returned as ``dtype``.
 
     Reduces a low-precision gradient straight into the parameter dtype without
