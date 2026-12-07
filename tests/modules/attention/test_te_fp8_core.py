@@ -2,9 +2,10 @@
 
 Selection and dP-state tests run anywhere. The numerical tests need
 ``transformer_engine`` and a GPU whose cuDNN serves FP8 fused attention (sm90 and
-sm100); they skip otherwise. They compare the core against the fp32 ``math`` core, so
-the tolerances are those of 8-bit inputs, not of a bug-free fp32 kernel. Re-run them
-whenever the TE release (``cudnn_fp8.TE_FP8_VERSION``) changes.
+sm100); they skip otherwise, but an error raised by the core itself fails them. They
+compare the core against the fp32 ``math`` core, so the tolerances are those of 8-bit
+inputs, not of a bug-free fp32 kernel. Re-run them whenever the TE release
+(``cudnn_fp8.TE_FP8_VERSION``) changes.
 """
 
 import pytest
@@ -17,17 +18,20 @@ fp8 = te_cores.cudnn_fp8
 
 
 @pytest.fixture(scope="module")
-def _fp8_core_supported():
-    """Skip unless the FP8 core runs on this GPU; probes our core with a tiny call."""
-    try:
-        q = torch.randn(1, 2, 128, 128, device="cuda", dtype=torch.bfloat16)
-        fp8.forward(q, q, q, 128**-0.5, 0.0)
-        torch.cuda.synchronize()
-    except Exception as err:
-        pytest.skip(f"FP8 fused attention not available here: {type(err).__name__}")
+def _fp8_gpu():
+    """Skip unless TE's FP8 attention API imports and the GPU is sm90 or sm100.
+
+    Decided from the import and the GPU generation alone, never by calling the
+    core: an error inside the core must fail the test, not turn into a skip.
+    """
+    if not fp8.CUDNN_FP8_CORE_AVAILABLE:
+        pytest.skip("transformer_engine's FP8 fused-attention API does not import")
+    major = torch.cuda.get_device_capability()[0]
+    if torch.version.hip is not None or major not in te_cores._FP8_SM_MAJORS:
+        pytest.skip(f"cuDNN has no FP8 fused attention on sm{major}x")
 
 
-needs_fp8 = pytest.mark.usefixtures("_fp8_core_supported")
+needs_fp8 = pytest.mark.usefixtures("_fp8_gpu")
 
 
 class TestSelection:
