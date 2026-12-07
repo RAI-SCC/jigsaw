@@ -148,6 +148,10 @@ class TestDpaFp8OnGpu:
     @pytest.fixture(autouse=True)
     def _dpa_fp8(self, monkeypatch):
         monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
+        # These tests run one independent attention per rank (solo groups). The
+        # default world-group amax reduction would make every attention call a
+        # collective over all ranks, so one rank failing an assert hangs the rest.
+        monkeypatch.setenv("JIGSAW_TE_FP8_REDUCE_AMAX", "0")
 
     def _pair(self, device, group):
         """An FP8 module and an ``sdpa`` module with identical weights."""
@@ -158,7 +162,8 @@ class TestDpaFp8OnGpu:
         ref.load_state_dict(state)
         return fp8, ref
 
-    def test_wiring(self, device, solo_group):
+    def test_wiring(self, device, solo_group, monkeypatch):
+        monkeypatch.delenv("JIGSAW_TE_FP8_REDUCE_AMAX")  # the default; build only
         model = _build_attn("te", device, solo_group)
         assert (
             model.attn_core.__func__ is attention.DistributedAttention._te_dpa_fp8_core
