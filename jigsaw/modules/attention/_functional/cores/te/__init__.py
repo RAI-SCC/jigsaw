@@ -2,11 +2,9 @@
 
 :mod:`.cudnn` (TE's fused kernels) on sm90+, :mod:`.flash` (``flash_attn``) on
 sm80-89; see :func:`select_core`. Both implement the core contract in :mod:`..`.
-Set ``JIGSAW_TE_CORE=cudnn|flash|cudnn_fp8|dpa_fp8`` to override the choice;
-``cudnn_fp8`` (:mod:`.cudnn_fp8`) is the cuDNN core with FP8 attention GEMMs and is
-only ever picked this way. ``dpa_fp8`` makes the plain (non-ring, non-Ulysses) path
-call ``te.DotProductAttention`` under FP8 delayed scaling, which also runs on sm90;
-see :func:`dpa_fp8_requested`.
+Set ``JIGSAW_TE_CORE=cudnn|flash|dpa_fp8`` to override the choice; ``dpa_fp8`` makes
+the plain (non-ring, non-Ulysses) path call ``te.DotProductAttention`` under FP8
+delayed scaling; see :func:`dpa_fp8_requested`.
 """
 
 from __future__ import annotations
@@ -16,7 +14,7 @@ from types import ModuleType
 
 import torch
 
-from . import cudnn, cudnn_fp8, flash
+from . import cudnn, flash
 
 #: Per-core availability: ``cudnn`` needs ``transformer_engine``, ``flash`` needs
 #: ``flash_attn``.
@@ -28,11 +26,7 @@ TE_CORE_AVAILABLE = CUDNN_CORE_AVAILABLE or FLASH_CORE_AVAILABLE
 
 _ENV_OVERRIDE = "JIGSAW_TE_CORE"
 _DPA_FP8 = "dpa_fp8"
-_CORES: dict[str, ModuleType] = {
-    "cudnn": cudnn,
-    "flash": flash,
-    "cudnn_fp8": cudnn_fp8,
-}
+_CORES: dict[str, ModuleType] = {"cudnn": cudnn, "flash": flash}
 
 #: First SM major version that gets the cuDNN core (9 = Hopper and newer).
 _CUDNN_MIN_MAJOR = 9
@@ -44,20 +38,6 @@ def _available(core: ModuleType) -> bool:
         if core is cudnn
         else core.FLASH_CORE_AVAILABLE  # type: ignore[attr-defined]
     )
-
-
-def _require_fp8(device: torch.device) -> None:
-    """Raise unless the FP8 core can run: TE's FP8 path importable, sm90+, no ROCm."""
-    if not cudnn_fp8.CUDNN_FP8_CORE_AVAILABLE:
-        raise RuntimeError(
-            f"{_ENV_OVERRIDE}=cudnn_fp8 needs a transformer_engine whose FP8 "
-            "fused-attention API imports (see cudnn_fp8.TE_FP8_VERSION)."
-        )
-    if device.type == "cuda" and (
-        torch.version.hip is not None
-        or torch.cuda.get_device_capability(device)[0] < _CUDNN_MIN_MAJOR
-    ):
-        raise RuntimeError(f"{_ENV_OVERRIDE}=cudnn_fp8 needs an NVIDIA sm90+ GPU.")
 
 
 def dpa_fp8_requested() -> bool:
@@ -107,8 +87,6 @@ def select_core(device: torch.device) -> ModuleType:
                 f"{_ENV_OVERRIDE}={override!r}; expected one of "
                 f"{sorted([*_CORES, _DPA_FP8])}."
             )
-        if override == "cudnn_fp8":
-            _require_fp8(device)
         return _CORES[override]
 
     if device.type != "cuda":

@@ -1,0 +1,166 @@
+"""FP8 attention through ``te.DotProductAttention`` (``JIGSAW_TE_CORE=dpa_fp8``).
+
+The selection and rejection tests run anywhere. The numerical tests need an sm90+
+GPU and ``transformer_engine`` (the container); they compare against the ``sdpa``
+backend, so the tolerances are those of 8-bit attention inputs.
+"""
+
+import pytest
+import torch
+import torch.distributed as dist
+
+from jigsaw.modules.attention import _attention as attention
+from jigsaw.modules.attention._functional.cores import te as te_cores
+
+CPU = torch.device("cpu")
+
+
+@pytest.fixture(scope="module")
+def solo_group():
+    """A 1-rank process group for the current rank (no cross-rank coupling)."""
+    if not dist.is_initialized():
+        pytest.skip("needs an initialized process group")
+    me = dist.get_rank()
+    mine = None
+    for r in range(dist.get_world_size()):
+        group = dist.new_group(ranks=[r])
+        if r == me:
+            mine = group
+    return mine
+
+
+def _build_attn(attn_backend, device, group, **overrides):
+    """Non-ring ``DistributedAttention`` wired to a 1-rank ``group``."""
+    kwargs = dict(
+        in_dim=256,
+        embed_dim=256,
+        out_dim=256,
+        heads=2,
+        dropout_p=0.0,
+        local_rank=0,
+        device=device,
+        spatial_group=group,
+        channel_group=group,
+        ring=False,
+        attn_backend=attn_backend,
+    )
+    kwargs.update(overrides)
+    return attention.DistributedAttention(**kwargs)
+
+
+class TestSelection:
+    def test_requested_only_by_env(self, monkeypatch):
+        monkeypatch.delenv("JIGSAW_TE_CORE", raising=False)
+        assert not te_cores.dpa_fp8_requested()
+        monkeypatch.setenv("JIGSAW_TE_CORE", "cudnn")
+        assert not te_cores.dpa_fp8_requested()
+        monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
+        assert te_cores.dpa_fp8_requested()
+
+    def test_select_core_serves_the_head_dim_check(self, monkeypatch):
+        monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
+        assert te_cores.select_core(CPU) is te_cores.cudnn
+
+    def test_unknown_override_lists_dpa_fp8_only(self, monkeypatch):
+        monkeypatch.setenv("JIGSAW_TE_CORE", "nonsense")
+        with pytest.raises(ValueError, match="dpa_fp8") as err:
+            te_cores.select_core(CPU)
+        assert "cudnn_fp8" not in str(err.value)
+
+    def test_default_selection_never_picks_dpa_fp8(self, monkeypatch):
+        monkeypatch.delenv("JIGSAW_TE_CORE", raising=False)
+        assert not te_cores.dpa_fp8_requested()
+
+
+class TestRejections:
+    """``dpa_fp8`` serves the plain path only: ring and Ulysses need the softmax LSE."""
+
+    @pytest.fixture(autouse=True)
+    def _dpa_fp8(self, monkeypatch):
+        monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
+        monkeypatch.setattr(attention, "JIGSAW_TE_AVAILABLE", True)
+
+    @pytest.mark.parametrize("mode", ["ring", "ulysses"])
+    def test_sequence_parallel_raises(self, device, solo_group, mode):
+        with pytest.raises(ValueError, match="dpa_fp8 only serves the plain"):
+            _build_attn("te", device, solo_group, **{mode: True})
+
+    def test_other_backends_ignore_the_env(self, device, solo_group):
+        model = _build_attn("sdpa", device, solo_group)
+        assert not model.te and not hasattr(model, "_te_dpa")
+
+
+def _is_sm90() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
+
+
+def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
+    return ((a.float() - b.float()).norm() / b.float().norm()).item()
+
+
+@pytest.mark.te_required
+@pytest.mark.gpu_required
+@pytest.mark.skipif(not _is_sm90(), reason="needs an sm90+ GPU")
+class TestDpaFp8OnGpu:
+    @pytest.fixture(autouse=True)
+    def _dpa_fp8(self, monkeypatch):
+        monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
+
+    def _pair(self, device, group):
+        """An FP8 module and an ``sdpa`` module with identical weights."""
+        torch.manual_seed(0)
+        fp8 = _build_attn("te", device, group)
+        ref = _build_attn("sdpa", device, group)
+        state = {k: v for k, v in fp8.state_dict().items() if "_te_dpa" not in k}
+        ref.load_state_dict(state)
+        return fp8, ref
+
+    def test_wiring(self, device, solo_group):
+        model = _build_attn("te", device, solo_group)
+        assert (
+            model.attn_core.__func__ is attention.DistributedAttention._te_dpa_fp8_core
+        )
+        assert model._te_fp8_recipe.fp8_dpa is True
+        assert not getattr(model._te_fp8_recipe, "fp8_mha", False)
+
+    def test_attn_mask_raises(self, device, solo_group):
+        model = _build_attn("te", device, solo_group)
+        q = torch.randn(1, 16, 2, 128, device=device, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="attn_mask"):
+            model._te_dpa_fp8_core(
+                q, q, q, attn_mask=torch.zeros(16, 16, device=device)
+            )
+
+    def test_forward_backward_matches_sdpa(self, device, solo_group):
+        fp8, ref = self._pair(device, solo_group)
+        x = torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16)
+        g = torch.randn_like(x)
+        grads = []
+        outs = []
+        for model in (fp8, ref):
+            model = model.to(torch.bfloat16)
+            xi = x.clone().requires_grad_()
+            out = model(xi)
+            out.backward(g)
+            outs.append(out.detach())
+            grads.append(xi.grad)
+        assert torch.isfinite(outs[0]).all() and torch.isfinite(grads[0]).all()
+        assert _rel(outs[0], outs[1]) < 0.1
+        assert _rel(grads[0], grads[1]) < 0.25
+
+    def test_repeated_calls_stay_close(self, device, solo_group):
+        """The amax history updates between calls; later calls must not drift off."""
+        fp8, ref = self._pair(device, solo_group)
+        fp8, ref = fp8.to(torch.bfloat16), ref.to(torch.bfloat16)
+        for step in range(4):
+            torch.manual_seed(step)
+            x = torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16)
+            assert _rel(fp8(x), ref(x)) < 0.1, f"step {step}"
+
+    def test_no_grad_forward(self, device, solo_group):
+        fp8, _ = self._pair(device, solo_group)
+        fp8 = fp8.to(torch.bfloat16)
+        x = torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16)
+        with torch.no_grad():
+            out = fp8(x)
+        assert not out.requires_grad and torch.isfinite(out).all()

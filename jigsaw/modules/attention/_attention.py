@@ -814,9 +814,6 @@ class DistributedAttention(torch.nn.Module):
             Output of attention computation, ``[batch, seq, heads * head_dim]``.
         """
         import transformer_engine.pytorch as te
-        from transformer_engine.pytorch.attention.dot_product_attention.utils import (
-            META_S,
-        )
 
         if attn_mask is not None:
             raise ValueError("JIGSAW_TE_CORE=dpa_fp8 does not support attn_mask.")
@@ -828,10 +825,6 @@ class DistributedAttention(torch.nn.Module):
         out = _TEDotProductAttentionFP8.apply(
             q, k, v, attn, [], torch.is_grad_enabled()
         )
-        # cuDNN quantizes the unnormalized exp(s - rowmax), which reaches 1, but
-        # TE scales S from the amax of the normalized softmax: S saturates and
-        # the output shrinks. Pin S's scale at the E4M3 maximum instead.
-        self._te_dpa.fp8_meta["scaling_fwd"].scale[META_S] = 448.0
         return cast(torch.Tensor, out)
 
     def _ring_attn_core(
