@@ -27,6 +27,7 @@ try:
         AttnBiasType,
         AttnMaskType,
         FusedAttnBackend,
+        QKVFormat,
         QKVLayout,
         SoftmaxType,
         fused_attn_bwd,
@@ -40,9 +41,9 @@ except Exception:  # pragma: no cover - TE not installed (no container)
 
 _LAYOUT = "bshd_bshd_bshd"
 
-#: cuDNN's fused kernels need a head dim that is a multiple of 8, up to 256 on
-#: sm90 and up to 128 elsewhere: TE has no fused backward above 128 on other
-#: architectures, Blackwell included.
+#: cuDNN's fused kernels need a head dim that is a multiple of 8. Before TE 2.20,
+#: TE's own table allows up to 256 on sm90 and up to 128 elsewhere (no fused
+#: backward above 128, Blackwell included); TE >= 2.20 asks cuDNN instead.
 _HEAD_DIM_MULTIPLE = 8
 
 
@@ -50,7 +51,9 @@ def check_head_dim(head_dim: int, device: torch.device) -> None:
     """Check cuDNN's fused kernels can serve ``head_dim`` on ``device``.
 
     Fails at module construction; :func:`_fused_attn_backend` remains the
-    definitive check at the first call.
+    definitive check at the first call. On a CUDA device with TE >= 2.20 it asks
+    TE for a forward and backward backend at a nominal shape, since TE then
+    defers to cuDNN, whose limits depend on the GPU and the cuDNN release.
 
     Parameters
     ----------
@@ -64,6 +67,23 @@ def check_head_dim(head_dim: int, device: torch.device) -> None:
     ValueError
         If ``head_dim`` is not a multiple of 8 or exceeds this GPU's limit.
     """
+    if device.type == "cuda" and CUDNN_CORE_AVAILABLE and _FusedAttentionParams:
+        if head_dim % _HEAD_DIM_MULTIPLE == 0:
+            try:
+                with torch.cuda.device(device):
+                    _fused_attn_backend(
+                        True, torch.bfloat16, 1, 128, 128, head_dim, 0.0
+                    )
+                return
+            except RuntimeError as err:
+                reason = f" ({err})"
+        else:
+            reason = ""
+        raise ValueError(
+            f"attn_backend='te' (cuDNN core) needs embed_dim // heads to be a "
+            f"multiple of {_HEAD_DIM_MULTIPLE} that cuDNN serves on this GPU, got "
+            f"{head_dim}{reason}."
+        )
     sm90 = device.type != "cuda" or torch.cuda.get_device_capability(device)[0] == 9
     max_head_dim = 256 if sm90 else 128
     if head_dim % _HEAD_DIM_MULTIPLE != 0 or head_dim > max_head_dim:
@@ -181,6 +201,20 @@ def _full_cu_seqlens(batch: int, seqlen: int, device: torch.device) -> torch.Ten
     )
 
 
+try:
+    # TE >= 2.20 describes the problem with one params object and returns
+    # ``(backend, reject_message)``; older TE takes 19 positional arguments.
+    from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+        FusedAttentionParams as _FusedAttentionParams,
+    )
+except Exception:
+    _FusedAttentionParams = None
+
+
+def _as_te_dtype(dtype: torch.dtype | tex.DType) -> tex.DType:
+    return TE_DType[dtype] if isinstance(dtype, torch.dtype) else dtype
+
+
 @functools.cache
 def _fused_attn_backend(
     is_training: bool,
@@ -190,42 +224,79 @@ def _fused_attn_backend(
     seqlen_kv: int,
     head_dim: int,
     dropout_p: float,
+    *,
+    batch: int = 1,
+    o_dtype: torch.dtype | tex.DType | None = None,
+    do_dtype: torch.dtype | tex.DType | None = None,
+    dqkv_dtype: torch.dtype | tex.DType | None = None,
 ) -> tex.NVTE_Fused_Attn_Backend:
     """Ask cuDNN which fused-attention sub-backend serves this problem shape.
 
     Cached on its arguments: the ring calls it once per chunk per ring step, and
     the answer only depends on the (shape, dtype, dropout) problem description.
+    ``dtype`` is the Q/K/V dtype: a torch dtype for the F16 kernels, a
+    ``tex.DType`` (FP8 E4M3/E5M2) for :mod:`.cudnn_fp8`. ``o_dtype``, ``do_dtype``
+    and ``dqkv_dtype`` default to it; only TE >= 2.20 reads them and ``batch``.
     Raises :class:`RuntimeError` if no sub-backend serves it.
     """
-    # A torch dtype for the F16 kernels, a ``tex.DType`` (FP8 E4M3/E5M2) for
-    # :mod:`.cudnn_fp8`, which asks the same question for the FP8 sub-backend.
-    te_dtype = TE_DType[dtype] if isinstance(dtype, torch.dtype) else dtype
-    backend = tex.get_fused_attn_backend(
-        is_training,
-        te_dtype,
-        te_dtype,
-        QKVLayout[_LAYOUT],
-        AttnBiasType["no_bias"],
-        AttnMaskType["no_mask"],
-        SoftmaxType["vanilla"],
-        dropout_p,
-        n_heads,
-        n_heads,  # num_gqa_groups
-        seqlen_q,
-        seqlen_kv,
-        head_dim,
-        head_dim,
-        -1,  # window_size left
-        -1,  # window_size right
-        False,  # return_max_logit
-        False,  # cuda_graph
-        False,  # deterministic
-    )
+    te_dtype = _as_te_dtype(dtype)
+    if _FusedAttentionParams is not None:
+        backend, reason = tex.get_fused_attn_backend(
+            _FusedAttentionParams(
+                is_training=is_training,
+                attn_mask_type=AttnMaskType["no_mask"],
+                bias_type=AttnBiasType["no_bias"],
+                softmax_type=SoftmaxType["vanilla"],
+                dropout=dropout_p,
+                qkv_dtype=te_dtype,
+                o_dtype=_as_te_dtype(o_dtype) if o_dtype is not None else te_dtype,
+                do_dtype=_as_te_dtype(do_dtype) if do_dtype is not None else te_dtype,
+                dqkv_dtype=(
+                    _as_te_dtype(dqkv_dtype) if dqkv_dtype is not None else te_dtype
+                ),
+                qkv_layout=QKVLayout[_LAYOUT],
+                o_format=QKVFormat["bshd"],
+                do_format=QKVFormat["bshd"],
+                dqkv_layout=QKVLayout[_LAYOUT],
+                batch_size=batch,
+                num_attn_heads=n_heads,
+                num_gqa_groups=n_heads,
+                head_dim_qk=head_dim,
+                head_dim_v=head_dim,
+                max_seqlen_q=seqlen_q,
+                max_seqlen_kv=seqlen_kv,
+                num_tokens_q=batch * seqlen_q,
+                num_tokens_kv=batch * seqlen_kv,
+            )
+        )
+    else:
+        reason = ""
+        backend = tex.get_fused_attn_backend(
+            is_training,
+            te_dtype,
+            te_dtype,
+            QKVLayout[_LAYOUT],
+            AttnBiasType["no_bias"],
+            AttnMaskType["no_mask"],
+            SoftmaxType["vanilla"],
+            dropout_p,
+            n_heads,
+            n_heads,  # num_gqa_groups
+            seqlen_q,
+            seqlen_kv,
+            head_dim,
+            head_dim,
+            -1,  # window_size left
+            -1,  # window_size right
+            False,  # return_max_logit
+            False,  # cuda_graph
+            False,  # deterministic
+        )
     if backend == FusedAttnBackend["No_Backend"]:
         raise RuntimeError(
             "TransformerEngine has no fused-attention backend for this shape "
             f"(heads={n_heads}, seqlen_q={seqlen_q}, seqlen_kv={seqlen_kv}, "
-            f"head_dim={head_dim}, dtype={dtype})."
+            f"head_dim={head_dim}, dtype={dtype})" + (f": {reason}" if reason else ".")
         )
     return backend
 
@@ -278,7 +349,7 @@ def forward(
             "for both."
         )
     q_b, k_b, v_b = (_to_bshd(t, layout) for t in (q, k, v))
-    backend = _fused_attn_backend(True, q_b.dtype, h, s_q, s_kv, d, dropout_p)
+    backend = _fused_attn_backend(True, q_b.dtype, h, s_q, s_kv, d, dropout_p, batch=b)
     cu_q = _full_cu_seqlens(b, s_q, q.device)
     cu_kv = _full_cu_seqlens(b, s_kv, q.device)
 
@@ -380,7 +451,7 @@ def backward(
     _check_backward(q, logsumexp, dropout_p, rng_state, layout)
     b, h, s_q, s_kv, d = _shape(q, k, layout)
     q_b, k_b, v_b, o_b, do_b = (_to_bshd(t, layout) for t in (q, k, v, out, grad_out))
-    backend = _fused_attn_backend(True, q_b.dtype, h, s_q, s_kv, d, dropout_p)
+    backend = _fused_attn_backend(True, q_b.dtype, h, s_q, s_kv, d, dropout_p, batch=b)
     cu_q = _full_cu_seqlens(b, s_q, q.device)
     cu_kv = _full_cu_seqlens(b, s_kv, q.device)
     # cuDNN's bwd needs the LSE as (b, h, s_q, 1) in fp32; 16-bit gives wrong grads.

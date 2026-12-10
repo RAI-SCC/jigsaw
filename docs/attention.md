@@ -16,7 +16,26 @@
   neither importable it warns and falls back to `sdpa`. `JIGSAW_TE_CORE=cudnn|flash`
   overrides the choice of core (`cudnn` on ROCm is untested). `JIGSAW_TE_CORE=dpa_fp8`
   runs the plain path (no ring, no Ulysses) on `te.DotProductAttention` under FP8
-  delayed scaling, with per-layer scales kept by TE; it works on sm90.
+  delayed scaling, with per-layer scales kept by TE; it runs on sm90 and sm100 (cuDNN
+  has no FP8 fused attention on sm12x). On TE >= 2.16 the softmax S is quantized
+  with a fixed scale at the E4M3 maximum, through TE's (experimental) `CustomRecipe`:
+  TE's own S scale follows the normalized-softmax amax and saturates diffuse attention
+  (long sequences, QK norm), up to 0.5-0.8 relative error. Older TE keeps TE's S
+  scale and warns once. TE refreshes the backward scales only from its
+  Linear-family modules (TE issue #3778), so the attention does it itself after each
+  backward; set `JIGSAW_TE_FP8_UPDATE_BWD_SCALES=0` if TE Linear layers in the same
+  autocast region, or the training loop, already call
+  `FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)` once per step.
+  The amax is max-reduced over the channel group, whose ranks hold the heads of the
+  same tokens (one small all-reduce per attention call in the forward and backward);
+  spatial ranks, data-parallel replicas and the non-distributed `Attention` keep their
+  scales local. Set `JIGSAW_TE_FP8_REDUCE_AMAX=0` to keep every scale local.
+  For ring and Ulysses attention use `JIGSAW_TE_CORE=cudnn_fp8` instead: the cuDNN
+  core with FP8 attention GEMMs, which returns the softmax LSE the ring merges with.
+  Q/K/V/O/dO/dQKV use current scaling (no state), S is fixed at the E4M3 maximum, and
+  dP follows the largest amax of the last 16 backward calls
+  (`JIGSAW_TE_FP8_DP_HISTORY`); `JIGSAW_TE_FP8_FORMAT=e4m3` makes the gradients E4M3
+  too. Both FP8 paths need an sm90 or sm100 GPU.
 
 ## Sequence parallelism: ring vs. Ulysses
 

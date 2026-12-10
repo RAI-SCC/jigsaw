@@ -1,11 +1,11 @@
-"""TransformerEngine's cuDNN *FP8* fused-attention core (``te.cudnn_fp8``), sm90+.
+"""TransformerEngine's cuDNN *FP8* fused-attention core (``te.cudnn_fp8``), sm90/sm100.
 
 Same contract as :mod:`.cudnn` (so the ring, Ulysses and plain paths use it
 unchanged) but the two attention GEMMs run on FP8 tensor cores. Select it with
 ``JIGSAW_TE_CORE=cudnn_fp8`` together with ``attn_backend="te"``; the optional
 ``JIGSAW_TE_FP8_FORMAT`` picks the QKV format (see below).
 
-This mirrors what ``te.DotProductAttention`` does under ``fp8_autocast`` with a
+This mirrors what ``te.DotProductAttention`` does under ``te.autocast`` with a
 ``Float8CurrentScaling`` recipe (TE's table in ``FusedAttention``):
 
 ====================  ===================================  ============  ==========
@@ -20,15 +20,25 @@ backward              Q/K/V (re-quantized), dO: E5M2 (CS)  dP: E5M2 (DS) dQ/dK/d
   shared across layers or ring steps. The backward re-quantizes the same bf16
   chunk it quantized in the forward, which gives the same FP8 values.
 * **S and dP use delayed scaling**, which the cuDNN FP8 kernel requires: a
-  module-level scale/amax pair per device. S is a softmax probability, so its
-  scale is fixed at the E4M3 maximum; dP's scale follows the amax the kernel
-  records in the previous backward call (the first call uses scale 1).
-  The state is shared by every layer on the device.
+  module-level scale/amax pair per device.
+
+  *S* is fixed at the E4M3 maximum. The kernel quantizes probabilities relative to
+  the row maximum, so they lie in ``[0, 1]`` whatever the sequence length. A scale
+  derived from the amax of the normalized softmax (what ``te.DotProductAttention``
+  does) is about ``448 / max_prob`` and saturates for diffuse attention, which is
+  the rule for long sequences: the error grew from 0.06 at 256 tokens to 0.5 at
+  8192 (QK norm), measured against an fp32 reference on sm100.
+
+  *dP* follows the largest amax of the last ``JIGSAW_TE_FP8_DP_HISTORY`` backward
+  calls (default 16; ``1`` follows only the previous call), with one bit of
+  headroom. The first backward on a device runs twice: the first pass only
+  measures the amax, so no call quantizes with the initial scale of 1.
+  The state is shared by every layer and ring step on the device.
 * Inputs and outputs stay bf16/fp16: the quantization is internal, so the ring's
   LSE merge and dK/dV accumulation are unchanged.
 
-Not supported: dropout, bias, mask, GQA (as for :mod:`.cudnn`), and FP8 on
-anything below sm90.
+Not supported: dropout, bias, mask, GQA (as for :mod:`.cudnn`), and FP8 on any GPU
+but sm90 and sm100 (cuDNN rejects sm12x).
 
 Bound to a TE release: see :data:`TE_FP8_VERSION`. The calls below follow the
 FP8 path of ``te.pytorch.attention.dot_product_attention.backends`` of the TE
@@ -79,6 +89,7 @@ check_head_dim = cudnn.check_head_dim
 _LAYOUT = cudnn._LAYOUT
 _E4M3_MAX = 448.0
 _E5M2_MAX = 57344.0
+_DP_HISTORY = 16  #: default window of backward calls whose dP amax is kept
 _warned_version = False
 
 
@@ -102,15 +113,32 @@ def _check_version() -> None:
         )
 
 
+def _dp_history() -> int:
+    """Return the dP amax window from ``JIGSAW_TE_FP8_DP_HISTORY``."""
+    raw = os.environ.get("JIGSAW_TE_FP8_DP_HISTORY", str(_DP_HISTORY))
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise ValueError(f"JIGSAW_TE_FP8_DP_HISTORY={raw!r}; expected an integer >= 1.")
+    return n
+
+
 class _State:
     """Delayed-scaling state of the S and dP quantizers for one device."""
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, history: int | None = None) -> None:
         def t(v: float) -> torch.Tensor:
             return torch.full((1,), v, dtype=torch.float32, device=device)
 
         self.s_scale, self.s_amax = t(_E4M3_MAX), t(0.0)
         self.dp_scale, self.dp_amax = t(1.0), t(0.0)
+        self.dp_history = torch.zeros(
+            history or _dp_history(), dtype=torch.float32, device=device
+        )
+        #: ``False`` until the first backward has measured a dP amax.
+        self.calibrated = False
         self.device = device
 
     def s_quantizer(self) -> Any:
@@ -126,10 +154,16 @@ class _State:
         return q
 
     def update_dp(self) -> None:
-        """Set dP's scale from the amax the backward just recorded (no host sync)."""
-        amax = self.dp_amax.clamp(min=torch.finfo(torch.float32).tiny)
-        new = _E5M2_MAX / (2.0 * amax)  # 1 bit of headroom
-        self.dp_scale.copy_(torch.where(self.dp_amax > 0, new, self.dp_scale))
+        """Set dP's scale from the largest amax in the window (no host sync).
+
+        The kernel wrote the latest amax to ``dp_amax``; it enters the window and
+        the scale keeps one bit of headroom below the window maximum. A window
+        without any positive amax leaves the scale unchanged.
+        """
+        self.dp_history = torch.cat([self.dp_amax, self.dp_history[:-1]])
+        peak = self.dp_history.max()
+        new = _E5M2_MAX / (2.0 * peak.clamp(min=torch.finfo(torch.float32).tiny))
+        self.dp_scale.copy_(torch.where(peak > 0, new, self.dp_scale))
         self.dp_amax.zero_()
 
 
@@ -165,11 +199,61 @@ def _cs_quantizer(dtype: Any, device: torch.device) -> Any:
 
 
 def _dequant(t: Any, like: torch.Tensor) -> torch.Tensor:
-    """Return a kernel output as a plain tensor of ``like``'s dtype and shape."""
-    if hasattr(t, "dequantize"):
+    """Return a kernel output as a plain tensor of ``like``'s dtype and shape.
+
+    TE returns either its own quantized tensor, which carries its scale, or a plain
+    tensor already in the 16-bit output dtype. ``hasattr(t, "dequantize")`` cannot tell
+    them apart: every ``torch.Tensor`` has PyTorch's own ``dequantize()``, which takes
+    no ``dtype``.
+
+    Raises
+    ------
+    TypeError
+        If a plain tensor comes back in another dtype, e.g. raw FP8 data whose scale
+        would be lost.
+    """
+    if type(t) is torch.Tensor:
+        if t.dtype != like.dtype:
+            raise TypeError(
+                f"cudnn_fp8: TE returned a plain {t.dtype} tensor where "
+                f"{like.dtype} was expected."
+            )
+    else:
         t = t.dequantize(dtype=like.dtype)
     out: torch.Tensor = t.view(like.shape)
     return out
+
+
+def _backend(
+    qkv_dtype: Any,
+    model_dtype: torch.dtype,
+    h: int,
+    s_q: int,
+    s_kv: int,
+    d: int,
+    dropout_p: float,
+    b: int,
+) -> Any:
+    """:func:`.cudnn._fused_attn_backend` for TE's FP8 current-scaling dtypes.
+
+    Q/K/V and dO are FP8, dQ/dK/dV are in model precision, and O is too unless
+    ``NVTE_DPA_FP8CS_O_in_F16=0``.
+    """
+    _, grad_dtype = _fp8_dtypes()
+    o_in_f16 = os.environ.get("NVTE_DPA_FP8CS_O_in_F16", "1") == "1"
+    return cudnn._fused_attn_backend(
+        True,
+        qkv_dtype,
+        h,
+        s_q,
+        s_kv,
+        d,
+        dropout_p,
+        batch=b,
+        o_dtype=model_dtype if o_in_f16 else qkv_dtype,
+        do_dtype=grad_dtype,
+        dqkv_dtype=model_dtype,
+    )
 
 
 def _quantize_qkv(
@@ -234,7 +318,7 @@ def forward(
 
     q8, k8, v8, qkv_layout, scale_inv_format = _quantize_qkv(q_b, k_b, v_b, device)
     qkv_dtype, _ = _fp8_dtypes()
-    backend = cudnn._fused_attn_backend(True, qkv_dtype, h, s_q, s_kv, d, dropout_p)
+    backend = _backend(qkv_dtype, q.dtype, h, s_q, s_kv, d, dropout_p, b)
     cu_q = cudnn._full_cu_seqlens(b, s_q, device)
     cu_kv = cudnn._full_cu_seqlens(b, s_kv, device)
     out, aux, *_ = cudnn._te_call(
@@ -351,7 +435,7 @@ def backward(
     else:
         o_arg = o_b
 
-    backend = cudnn._fused_attn_backend(True, qkv_dtype, h, s_q, s_kv, d, dropout_p)
+    backend = _backend(qkv_dtype, q.dtype, h, s_q, s_kv, d, dropout_p, b)
     cu_q = cudnn._full_cu_seqlens(b, s_q, device)
     cu_kv = cudnn._full_cu_seqlens(b, s_kv, device)
     # cuDNN's bwd needs the LSE as (b, h, s_q, 1) in fp32.
@@ -360,48 +444,52 @@ def backward(
         lse = lse.unsqueeze(-1)
     aux = [lse.contiguous(), torch.zeros(2, dtype=torch.int64, device=device)]
 
-    dq, dk, dv, *_rest = cudnn._te_call(
-        fused_attn_bwd,
-        required={
-            "max_seqlen_q": s_q,
-            "max_seqlen_kv": s_kv,
-            "cu_seqlens_q": cu_q,
-            "cu_seqlens_kv": cu_kv,
-            "q": q8,
-            "k": k8,
-            "v": v8,
-            "o": o_arg,
-            "d_o": do8,
-            "fake_dtype": q_b.dtype,
-            "aux_ctx_tensors": aux,
-            "fused_attention_backend": backend,
-            "attn_scale": scale,
-            "dropout": dropout_p,
-            "qkv_layout": qkv_layout,
-            "attn_bias_type": "no_bias",
-            "attn_mask_type": "no_mask",
-            "window_size": (-1, -1),
-        },
-        optional={
-            "dqkv_dtype": cudnn.TE_DType[q_b.dtype],
-            "cu_seqlens_q_padded": None,
-            "cu_seqlens_kv_padded": None,
-            "s_quantizer": st.s_quantizer(),
-            "dp_quantizer": st.dp_quantizer(),
-            "dqkv_quantizer": _cs_quantizer(grad_dtype, device),
-            "fast_zero_fill": True,
-            "o_format": "bshd",
-            "do_format": "bshd",
-            "dqkv_layout": _LAYOUT,
-            "qkv_scale_inv_format": scale_inv_format,
-            "do_scale_inv_format": None,
-            "softmax_type": "vanilla",
-            "bottom_right_diagonal": None,
-            "deterministic": False,
-            "cuda_graph": False,
-        },
-    )
-    st.update_dp()
+    # The first backward on a device runs twice: the first pass only measures dP's
+    # amax, because quantizing with the initial scale of 1 flushes a small dP to zero.
+    for _pass in range(1 if st.calibrated else 2):
+        dq, dk, dv, *_rest = cudnn._te_call(
+            fused_attn_bwd,
+            required={
+                "max_seqlen_q": s_q,
+                "max_seqlen_kv": s_kv,
+                "cu_seqlens_q": cu_q,
+                "cu_seqlens_kv": cu_kv,
+                "q": q8,
+                "k": k8,
+                "v": v8,
+                "o": o_arg,
+                "d_o": do8,
+                "fake_dtype": q_b.dtype,
+                "aux_ctx_tensors": aux,
+                "fused_attention_backend": backend,
+                "attn_scale": scale,
+                "dropout": dropout_p,
+                "qkv_layout": qkv_layout,
+                "attn_bias_type": "no_bias",
+                "attn_mask_type": "no_mask",
+                "window_size": (-1, -1),
+            },
+            optional={
+                "dqkv_dtype": cudnn.TE_DType[q_b.dtype],
+                "cu_seqlens_q_padded": None,
+                "cu_seqlens_kv_padded": None,
+                "s_quantizer": st.s_quantizer(),
+                "dp_quantizer": st.dp_quantizer(),
+                "dqkv_quantizer": _cs_quantizer(grad_dtype, device),
+                "fast_zero_fill": True,
+                "o_format": "bshd",
+                "do_format": "bshd",
+                "dqkv_layout": _LAYOUT,
+                "qkv_scale_inv_format": scale_inv_format,
+                "do_scale_inv_format": None,
+                "softmax_type": "vanilla",
+                "bottom_right_diagonal": None,
+                "deterministic": False,
+                "cuda_graph": False,
+            },
+        )
+        st.update_dp()
+    st.calibrated = True
     return (
         _from_bshd(_dequant(dq, q_b), layout),
         _from_bshd(_dequant(dk, k_b), layout),

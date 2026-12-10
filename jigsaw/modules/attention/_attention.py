@@ -156,13 +156,27 @@ if JIGSAW_TE_AVAILABLE:
             return (out, lse, rng_state), (0, 0, None)
 
 
+def _update_te_bwd_scales() -> None:
+    """Run TE's backward delayed-scaling update (amax reduction and scale refresh).
+
+    TE only triggers it from the backward of its Linear-family modules, so a
+    ``te.DotProductAttention`` that is the only TE module in its autocast region
+    keeps its backward scales at 1.0 and loses small gradients (TE issue #3778).
+    The update covers every FP8 module in TE's global state, so it must run once
+    per step: see ``JIGSAW_TE_FP8_UPDATE_BWD_SCALES``.
+    """
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
+
+
 class _TEDotProductAttentionFP8(torch.autograd.Function):
     """One autograd node around a ``te.DotProductAttention`` call.
 
     TE's module reads tensor storage, which ``torch.vmap`` (torch-blue's weight
     samples) forbids; :meth:`vmap` folds the vmapped axis into the batch instead.
     The forward builds TE's own graph on detached inputs and the backward runs
-    it with :func:`torch.autograd.grad`.
+    it with :func:`torch.autograd.grad`, then refreshes the backward scales.
     """
 
     @staticmethod
@@ -173,6 +187,7 @@ class _TEDotProductAttentionFP8(torch.autograd.Function):
         attn: Callable[..., torch.Tensor],
         stash: list,
         need_grad: bool,
+        update_bwd: bool,
     ) -> torch.Tensor:
         """Run ``attn(q, k, v)``; with ``need_grad``, keep its graph in ``stash``.
 
@@ -186,6 +201,8 @@ class _TEDotProductAttentionFP8(torch.autograd.Function):
             Fresh per call; receives the inputs and output of TE's graph.
         need_grad : bool
             Whether the caller records gradients.
+        update_bwd : bool
+            Whether the backward refreshes TE's backward scales itself.
 
         Returns
         -------
@@ -204,6 +221,7 @@ class _TEDotProductAttentionFP8(torch.autograd.Function):
     def setup_context(ctx: Any, inputs: tuple, output: torch.Tensor) -> None:
         """Keep TE's graph for :meth:`backward`."""
         stash = inputs[4]
+        ctx.update_bwd = inputs[6]
         if stash:
             ctx.leaves, ctx.out = stash.pop()
 
@@ -213,7 +231,9 @@ class _TEDotProductAttentionFP8(torch.autograd.Function):
     ) -> tuple[torch.Tensor | None, ...]:
         """dq/dk/dv from TE's own backward."""
         dq, dk, dv = torch.autograd.grad(ctx.out, ctx.leaves, grad_out)
-        return dq, dk, dv, None, None, None
+        if ctx.update_bwd:
+            _update_te_bwd_scales()
+        return dq, dk, dv, None, None, None, None
 
     @staticmethod
     def vmap(
@@ -225,6 +245,7 @@ class _TEDotProductAttentionFP8(torch.autograd.Function):
         attn: Callable[..., torch.Tensor],
         stash: list,
         need_grad: bool,
+        update_bwd: bool,
     ) -> tuple[torch.Tensor, int]:
         """Fold the vmapped (samples) axis into the batch, run one call, unfold."""
         q, k, v = (
@@ -233,7 +254,13 @@ class _TEDotProductAttentionFP8(torch.autograd.Function):
         )
         samples = q.shape[0]
         out = _TEDotProductAttentionFP8.apply(
-            q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1), attn, stash, need_grad
+            q.flatten(0, 1),
+            k.flatten(0, 1),
+            v.flatten(0, 1),
+            attn,
+            stash,
+            need_grad,
+            update_bwd,
         )
         return out.unflatten(0, (samples, -1)), 0
 
@@ -275,6 +302,29 @@ class _TECoreHost(Protocol):
     dropout_p: float
     training: bool
     te_core: ModuleType
+
+
+class _TEFp8Host(Protocol):
+    """Attributes the ``dpa_fp8`` builder and core use, shared the same way."""
+
+    heads: int
+    scale: float
+    dropout_p: float
+    _te_fp8_recipe: Any
+    _te_fp8_fixed_s: bool
+    _te_fp8_reduce_amax: bool
+    _te_amax_group: dist.ProcessGroup | None
+    _te_update_bwd_scales: bool
+    _te_dpa: torch.nn.Module
+
+    def _te_dpa_fp8_core(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        **kwargs: torch.Tensor,
+    ) -> torch.Tensor: ...
 
 
 class DistributedAttention(torch.nn.Module):
@@ -434,7 +484,8 @@ class DistributedAttention(torch.nn.Module):
         if self.te and te_core.dpa_fp8_requested() and (ring or ulysses):
             raise ValueError(
                 "JIGSAW_TE_CORE=dpa_fp8 only serves the plain attention path; "
-                "ring and ulysses need a core that returns the softmax LSE."
+                "ring and ulysses need a core that returns the softmax LSE, such as "
+                "JIGSAW_TE_CORE=cudnn_fp8."
             )
         # ``_te_bshd``: the plain TE core returns heads already folded.
         self._bshd_qkv = self.te or self.ulysses
@@ -445,9 +496,7 @@ class DistributedAttention(torch.nn.Module):
         if embed_dim % heads != 0:
             raise ValueError("embed_dim is not divisible by heads")
         if self.te:
-            te_core.select_core(self.device).check_head_dim(
-                embed_dim // heads, self.device
-            )
+            te_core.check_head_dim(embed_dim // heads, self.device)
 
         self.heads = heads // self.channel_group.size()
         self.scale = (embed_dim // heads) ** -0.5
@@ -626,7 +675,10 @@ class DistributedAttention(torch.nn.Module):
         match self.attn_backend:
             case AttnBackend.TE:
                 if te_core.dpa_fp8_requested():
-                    return self._build_te_dpa_fp8()
+                    return self._build_te_dpa_fp8(
+                        self.embed_dim // (self.heads * self.channel_group.size()),
+                        te_core.dpa_fp8_amax_group(self.channel_group),
+                    )
                 # Resolved once here so nothing branches per call; see
                 # `_functional.cores.te.select_core`.
                 self.te_core = te_core.select_core(self.device)
@@ -758,13 +810,27 @@ class DistributedAttention(torch.nn.Module):
         )
         return cast(torch.Tensor, out)
 
-    def _build_te_dpa_fp8(self) -> Callable[..., torch.Tensor]:
+    def _build_te_dpa_fp8(
+        self: _TEFp8Host, head_dim: int, amax_group: dist.ProcessGroup | None
+    ) -> Callable[..., torch.Tensor]:
         """Build ``te.DotProductAttention`` with an FP8 delayed-scaling recipe.
 
         TE keeps the amax history per module, so every layer has its own scales.
         Delayed scaling writes O and dQ/dK/dV in FP8, which cuDNN also serves on
-        sm90 (current scaling needs sm100). ``reduce_amax=False`` keeps the scales
-        local: no collective per call.
+        sm90 (current scaling needs sm100). S's scale is fixed at the E4M3 maximum
+        on TE >= 2.16 (see :func:`._functional.cores.te.dpa_fp8_recipe`). The amax
+        is max-reduced over ``amax_group`` unless ``JIGSAW_TE_FP8_REDUCE_AMAX=0``.
+        :class:`Attention` shares this builder, so it reads only ``heads``,
+        ``dropout_p`` and ``scale`` from the module.
+
+        Parameters
+        ----------
+        head_dim : int
+            Per-head embedding dimension.
+        amax_group : dist.ProcessGroup | None
+            Group to reduce the amax over
+            (:func:`._functional.cores.te.dpa_fp8_amax_group`); ``None`` keeps the
+            scales local.
 
         Returns
         -------
@@ -772,12 +838,16 @@ class DistributedAttention(torch.nn.Module):
             :meth:`_te_dpa_fp8_core`.
         """
         import transformer_engine.pytorch as te
-        from transformer_engine.common.recipe import DelayedScaling
 
-        self._te_fp8_recipe = DelayedScaling(fp8_dpa=True, reduce_amax=False)
+        # TE's ``None`` group defaults to the world group.
+        reduce_amax = amax_group is not None and te_core.dpa_fp8_reduce_amax()
+        self._te_fp8_recipe, self._te_fp8_fixed_s = te_core.dpa_fp8_recipe(reduce_amax)
+        self._te_fp8_reduce_amax = reduce_amax
+        self._te_amax_group = amax_group if reduce_amax else None
+        self._te_update_bwd_scales = te_core.dpa_fp8_update_bwd_scales()
         self._te_dpa = te.DotProductAttention(
             self.heads,
-            self.embed_dim // (self.heads * self.channel_group.size()),
+            head_dim,
             attention_dropout=self.dropout_p,
             qkv_format="bshd",
             attn_mask_type="no_mask",
@@ -786,7 +856,7 @@ class DistributedAttention(torch.nn.Module):
         return self._te_dpa_fp8_core
 
     def _te_dpa_fp8_core(
-        self,
+        self: _TEFp8Host,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -814,24 +884,21 @@ class DistributedAttention(torch.nn.Module):
             Output of attention computation, ``[batch, seq, heads * head_dim]``.
         """
         import transformer_engine.pytorch as te
-        from transformer_engine.pytorch.attention.dot_product_attention.utils import (
-            META_S,
-        )
 
         if attn_mask is not None:
             raise ValueError("JIGSAW_TE_CORE=dpa_fp8 does not support attn_mask.")
 
         def attn(qc: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor) -> torch.Tensor:
-            with te.fp8_autocast(enabled=True, fp8_recipe=self._te_fp8_recipe):
+            with te.autocast(
+                enabled=True,
+                recipe=self._te_fp8_recipe,
+                amax_reduction_group=self._te_amax_group,
+            ):
                 return cast(torch.Tensor, self._te_dpa(qc, kc, vc))
 
         out = _TEDotProductAttentionFP8.apply(
-            q, k, v, attn, [], torch.is_grad_enabled()
+            q, k, v, attn, [], torch.is_grad_enabled(), self._te_update_bwd_scales
         )
-        # cuDNN quantizes the unnormalized exp(s - rowmax), which reaches 1, but
-        # TE scales S from the amax of the normalized softmax: S saturates and
-        # the output shrinks. Pin S's scale at the E4M3 maximum instead.
-        self._te_dpa.fp8_meta["scaling_fwd"].scale[META_S] = 448.0
         return cast(torch.Tensor, out)
 
     def _ring_attn_core(
@@ -1236,7 +1303,9 @@ class Attention(torch.nn.Module):
         Whether the output projection has a bias.
     attn_backend : AttnBackend | str
         Attention core, ``"sdpa"`` (default) or ``"te"``. ``"te"`` falls back
-        to ``"sdpa"`` with a warning if no TE core is importable.
+        to ``"sdpa"`` with a warning if no TE core is importable, and runs FP8
+        ``te.DotProductAttention`` under ``JIGSAW_TE_CORE=dpa_fp8``, as
+        :class:`DistributedAttention` does.
     """
 
     def __init__(
@@ -1282,7 +1351,11 @@ class Attention(torch.nn.Module):
         if self.attn_backend == AttnBackend.MATH:
             raise ValueError("Attention supports attn_backend 'sdpa' or 'te' only")
         self.te = self.attn_backend == AttnBackend.TE
-        if self.te:
+        if self.te and te_core.dpa_fp8_requested():
+            te_core.check_head_dim(self.head_dim, torch.device(device or "cuda"))
+            # One rank holds the whole layer: no amax reduction.
+            self.attn_core = self._build_te_dpa_fp8(self.head_dim, None)
+        elif self.te:
             self.te_core = te_core.select_core(torch.device(device or "cuda"))
             self.attn_core = self._transformer_attn_core
         else:
@@ -1356,8 +1429,18 @@ class Attention(torch.nn.Module):
 
         return out
 
-    # Same TE core as the distributed module: bshd in, ``[b, s, h * d]`` out.
+    # Set by ``_build_te_dpa_fp8`` under ``JIGSAW_TE_CORE=dpa_fp8``.
+    _te_fp8_recipe: Any
+    _te_fp8_fixed_s: bool
+    _te_fp8_reduce_amax: bool
+    _te_amax_group: dist.ProcessGroup | None
+    _te_update_bwd_scales: bool
+    _te_dpa: torch.nn.Module
+
+    # Same TE cores as the distributed module: bshd in, ``[b, s, h * d]`` out.
     _transformer_attn_core = DistributedAttention._transformer_attn_core
+    _build_te_dpa_fp8 = DistributedAttention._build_te_dpa_fp8
+    _te_dpa_fp8_core = DistributedAttention._te_dpa_fp8_core
 
     def forward(
         self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
