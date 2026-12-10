@@ -41,9 +41,9 @@ except Exception:  # pragma: no cover - TE not installed (no container)
 
 _LAYOUT = "bshd_bshd_bshd"
 
-#: cuDNN's fused kernels need a head dim that is a multiple of 8, up to 256 on
-#: sm90 and up to 128 elsewhere: TE has no fused backward above 128 on other
-#: architectures, Blackwell included.
+#: cuDNN's fused kernels need a head dim that is a multiple of 8. Before TE 2.20,
+#: TE's own table allows up to 256 on sm90 and up to 128 elsewhere (no fused
+#: backward above 128, Blackwell included); TE >= 2.20 asks cuDNN instead.
 _HEAD_DIM_MULTIPLE = 8
 
 
@@ -51,7 +51,9 @@ def check_head_dim(head_dim: int, device: torch.device) -> None:
     """Check cuDNN's fused kernels can serve ``head_dim`` on ``device``.
 
     Fails at module construction; :func:`_fused_attn_backend` remains the
-    definitive check at the first call.
+    definitive check at the first call. On a CUDA device with TE >= 2.20 it asks
+    TE for a forward and backward backend at a nominal shape, since TE then
+    defers to cuDNN, whose limits depend on the GPU and the cuDNN release.
 
     Parameters
     ----------
@@ -65,6 +67,23 @@ def check_head_dim(head_dim: int, device: torch.device) -> None:
     ValueError
         If ``head_dim`` is not a multiple of 8 or exceeds this GPU's limit.
     """
+    if device.type == "cuda" and CUDNN_CORE_AVAILABLE and _FusedAttentionParams:
+        if head_dim % _HEAD_DIM_MULTIPLE == 0:
+            try:
+                with torch.cuda.device(device):
+                    _fused_attn_backend(
+                        True, torch.bfloat16, 1, 128, 128, head_dim, 0.0
+                    )
+                return
+            except RuntimeError as err:
+                reason = f" ({err})"
+        else:
+            reason = ""
+        raise ValueError(
+            f"attn_backend='te' (cuDNN core) needs embed_dim // heads to be a "
+            f"multiple of {_HEAD_DIM_MULTIPLE} that cuDNN serves on this GPU, got "
+            f"{head_dim}{reason}."
+        )
     sm90 = device.type != "cuda" or torch.cuda.get_device_capability(device)[0] == 9
     max_head_dim = 256 if sm90 else 128
     if head_dim % _HEAD_DIM_MULTIPLE != 0 or head_dim > max_head_dim:
