@@ -224,6 +224,38 @@ def _dequant(t: Any, like: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _backend(
+    qkv_dtype: Any,
+    model_dtype: torch.dtype,
+    h: int,
+    s_q: int,
+    s_kv: int,
+    d: int,
+    dropout_p: float,
+    b: int,
+) -> Any:
+    """:func:`.cudnn._fused_attn_backend` for TE's FP8 current-scaling dtypes.
+
+    Q/K/V and dO are FP8, dQ/dK/dV are in model precision, and O is too unless
+    ``NVTE_DPA_FP8CS_O_in_F16=0``.
+    """
+    _, grad_dtype = _fp8_dtypes()
+    o_in_f16 = os.environ.get("NVTE_DPA_FP8CS_O_in_F16", "1") == "1"
+    return cudnn._fused_attn_backend(
+        True,
+        qkv_dtype,
+        h,
+        s_q,
+        s_kv,
+        d,
+        dropout_p,
+        batch=b,
+        o_dtype=model_dtype if o_in_f16 else qkv_dtype,
+        do_dtype=grad_dtype,
+        dqkv_dtype=model_dtype,
+    )
+
+
 def _quantize_qkv(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, device: torch.device
 ) -> tuple[Any, Any, Any, Any, Any]:
@@ -286,7 +318,7 @@ def forward(
 
     q8, k8, v8, qkv_layout, scale_inv_format = _quantize_qkv(q_b, k_b, v_b, device)
     qkv_dtype, _ = _fp8_dtypes()
-    backend = cudnn._fused_attn_backend(True, qkv_dtype, h, s_q, s_kv, d, dropout_p)
+    backend = _backend(qkv_dtype, q.dtype, h, s_q, s_kv, d, dropout_p, b)
     cu_q = cudnn._full_cu_seqlens(b, s_q, device)
     cu_kv = cudnn._full_cu_seqlens(b, s_kv, device)
     out, aux, *_ = cudnn._te_call(
@@ -403,7 +435,7 @@ def backward(
     else:
         o_arg = o_b
 
-    backend = cudnn._fused_attn_backend(True, qkv_dtype, h, s_q, s_kv, d, dropout_p)
+    backend = _backend(qkv_dtype, q.dtype, h, s_q, s_kv, d, dropout_p, b)
     cu_q = cudnn._full_cu_seqlens(b, s_q, device)
     cu_kv = cudnn._full_cu_seqlens(b, s_kv, device)
     # cuDNN's bwd needs the LSE as (b, h, s_q, 1) in fp32.
