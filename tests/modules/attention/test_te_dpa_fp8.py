@@ -13,7 +13,7 @@ import torch.distributed as dist
 import jigsaw
 from jigsaw.modules.attention import _attention as attention
 from jigsaw.modules.attention._functional.cores import te as te_cores
-from tests.parity import assert_close
+from tests.parity import all_ranks_ok, assert_close
 
 CPU = torch.device("cpu")
 
@@ -355,7 +355,8 @@ class TestAmaxGroup:
 
     def test_channel_group(self, device):
         mesh = jigsaw.make_process_mesh({"row": 2, "col": 2}, device_type=device.type)
-        assert te_cores.dpa_fp8_amax_group(mesh["col"]) is mesh["col"]
+        ok = te_cores.dpa_fp8_amax_group(mesh["col"]) is mesh["col"]
+        assert all_ranks_ok(ok, device, dist.group.WORLD), "not the channel group"
 
     def test_single_channel_rank_reduces_nothing(self, device):
         """Spatial ranks and replicas keep their scales local."""
@@ -364,4 +365,84 @@ class TestAmaxGroup:
             model_parallel_axes=("row", "col"),
             device_type=device.type,
         )
-        assert te_cores.dpa_fp8_amax_group(mesh["col"]) is None
+        ok = te_cores.dpa_fp8_amax_group(mesh["col"]) is None
+        assert all_ranks_ok(ok, device, dist.group.WORLD), "a 1-rank group reduces"
+
+
+def _same_on_all_ranks(t: torch.Tensor, group: dist.ProcessGroup) -> bool:
+    """Whether ``t`` is bitwise equal on every rank of ``group``."""
+    parts = [torch.empty_like(t) for _ in range(group.size())]
+    dist.all_gather(parts, t.contiguous(), group=group)
+    return all(torch.equal(p, parts[0]) for p in parts)
+
+
+@pytest.mark.dist(4)
+@pytest.mark.te_required
+@pytest.mark.gpu_required
+@pytest.mark.usefixtures("_fp8_dpa_supported")
+class TestAmaxReductionOnGpu:
+    """TE's amax all-reduce runs over the channel group and no wider.
+
+    Every rank scales its input and cotangent by a different factor, so every
+    rank records a different local amax. With the reduction the channel ranks
+    must end up with identical scales while the two spatial rows keep different
+    ones; without it the channel ranks must differ too, which shows the probe
+    can see a missing reduction.
+    """
+
+    @pytest.mark.parametrize("reduce", [True, False], ids=["reduce", "local"])
+    def test_scales_shared_over_channel_group_only(self, device, monkeypatch, reduce):
+        from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+            META_DO,
+            META_QKV,
+        )
+
+        monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
+        monkeypatch.setenv("JIGSAW_TE_FP8_REDUCE_AMAX", "1" if reduce else "0")
+        mesh = jigsaw.make_process_mesh({"row": 2, "col": 2}, device_type=device.type)
+        world = dist.group.WORLD
+        torch.manual_seed(mesh["col"].rank())
+        model = attention.DistributedAttention(
+            in_dim=256,
+            embed_dim=256,
+            out_dim=256,
+            heads=4,
+            dropout_p=0.0,
+            local_rank=mesh["col"].rank(),
+            device=device,
+            spatial_group=mesh["row"],
+            channel_group=mesh["col"],
+            ring=False,
+            attn_backend="te",
+        ).to(torch.bfloat16)
+        wired = model._te_fp8_reduce_amax is reduce and (
+            model._te_amax_group is (mesh["col"] if reduce else None)
+        )
+        assert all_ranks_ok(wired, device, world), "amax group not wired"
+
+        factor = 1.0 + dist.get_rank()
+        torch.manual_seed(0)
+        x = torch.randn(2, 128, 128, device=device, dtype=torch.bfloat16) * factor
+        out = model(x.requires_grad_())
+        out.backward(torch.randn_like(out) * factor)
+
+        quantizers = model._te_dpa.quantizers
+        scales = torch.stack(
+            [
+                quantizers["scaling_fwd"][META_QKV].scale.reshape(()),
+                quantizers["scaling_bwd"][META_DO].scale.reshape(()),
+            ]
+        ).float()
+        updated = bool((scales != 1.0).all())
+        assert all_ranks_ok(updated, device, world), (
+            f"forward or backward scale never updated: {scales.tolist()}"
+        )
+        channel_same = _same_on_all_ranks(scales, mesh["col"])
+        rows_same = _same_on_all_ranks(scales, mesh["row"])
+        if reduce:
+            ok, what = channel_same and not rows_same, "shared over channel only"
+        else:
+            ok, what = not channel_same, "local to each rank"
+        assert all_ranks_ok(ok, device, world), (
+            f"scales not {what}: channel_same={channel_same}, rows_same={rows_same}"
+        )
