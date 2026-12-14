@@ -89,7 +89,12 @@ check_head_dim = cudnn.check_head_dim
 _LAYOUT = cudnn._LAYOUT
 _E4M3_MAX = 448.0
 _E5M2_MAX = 57344.0
-_DP_HISTORY = 16  #: default window of backward calls whose dP amax is kept
+#: Default window of backward calls whose dP amax is kept.
+_DP_HISTORY = 16
+_ENV_DP_HISTORY = "JIGSAW_TE_FP8_DP_HISTORY"
+_ENV_FORMAT = "JIGSAW_TE_FP8_FORMAT"
+#: TE's switch for O in 16 bit under FP8 current scaling (default ``1``).
+_ENV_O_IN_F16 = "NVTE_DPA_FP8CS_O_in_F16"
 _warned_version = False
 
 
@@ -115,13 +120,13 @@ def _check_version() -> None:
 
 def _dp_history() -> int:
     """Return the dP amax window from ``JIGSAW_TE_FP8_DP_HISTORY``."""
-    raw = os.environ.get("JIGSAW_TE_FP8_DP_HISTORY", str(_DP_HISTORY))
+    raw = os.environ.get(_ENV_DP_HISTORY, str(_DP_HISTORY))
     try:
         n = int(raw)
     except ValueError:
         n = 0
     if n < 1:
-        raise ValueError(f"JIGSAW_TE_FP8_DP_HISTORY={raw!r}; expected an integer >= 1.")
+        raise ValueError(f"{_ENV_DP_HISTORY}={raw!r}; expected an integer >= 1.")
     return n
 
 
@@ -142,12 +147,14 @@ class _State:
         self.device = device
 
     def s_quantizer(self) -> Any:
+        """Return S's E4M3 quantizer on this state's scale and amax."""
         q = Float8Quantizer(self.s_scale, self.s_amax, tex.DType.kFloat8E4M3)
         q.internal = True
         q.set_usage(rowwise=True, columnwise=False)
         return q
 
     def dp_quantizer(self) -> Any:
+        """Return dP's E5M2 quantizer on this state's scale and amax."""
         q = Float8Quantizer(self.dp_scale, self.dp_amax, tex.DType.kFloat8E5M2)
         q.internal = True
         q.set_usage(rowwise=True, columnwise=False)
@@ -171,6 +178,7 @@ _STATES: dict[torch.device, _State] = {}
 
 
 def _state(device: torch.device) -> _State:
+    """Return the S/dP state of ``device``, created on first use."""
     st = _STATES.get(device)
     if st is None:
         st = _STATES[device] = _State(device)
@@ -183,15 +191,21 @@ def _fp8_dtypes() -> tuple[Any, Any]:
     ``hybrid`` (default): E4M3 forward, E5M2 gradients (TE's default recipe).
     ``e4m3``: E4M3 for the gradients too.
     """
-    fmt = os.environ.get("JIGSAW_TE_FP8_FORMAT", "hybrid")
+    fmt = os.environ.get(_ENV_FORMAT, "hybrid")
     if fmt == "hybrid":
         return tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2
     if fmt == "e4m3":
         return tex.DType.kFloat8E4M3, tex.DType.kFloat8E4M3
-    raise ValueError(f"JIGSAW_TE_FP8_FORMAT={fmt!r}; expected 'hybrid' or 'e4m3'.")
+    raise ValueError(f"{_ENV_FORMAT}={fmt!r}; expected 'hybrid' or 'e4m3'.")
+
+
+def _o_in_f16() -> bool:
+    """Return whether O stays in 16 bit (``NVTE_DPA_FP8CS_O_in_F16``, default on)."""
+    return os.environ.get(_ENV_O_IN_F16, "1") == "1"
 
 
 def _cs_quantizer(dtype: Any, device: torch.device) -> Any:
+    """Return a current-scaling quantizer to ``dtype`` that yields TE tensors."""
     q = Float8CurrentScalingQuantizer(dtype, device)
     q.internal = False
     q.set_usage(rowwise=True, columnwise=False)
@@ -224,6 +238,15 @@ def _dequant(t: Any, like: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _check_no_dropout(dropout_p: float) -> None:
+    """Raise :class:`ValueError` for a nonzero ``dropout_p``: the core has no dropout."""
+    if dropout_p != 0.0:
+        raise ValueError(
+            f"attn_backend='te' (cuDNN FP8 core) does not support dropout, got "
+            f"dropout_p={dropout_p}."
+        )
+
+
 def _backend(
     qkv_dtype: Any,
     model_dtype: torch.dtype,
@@ -240,7 +263,7 @@ def _backend(
     ``NVTE_DPA_FP8CS_O_in_F16=0``.
     """
     _, grad_dtype = _fp8_dtypes()
-    o_in_f16 = os.environ.get("NVTE_DPA_FP8CS_O_in_F16", "1") == "1"
+    o_in_f16 = _o_in_f16()
     return cudnn._fused_attn_backend(
         True,
         qkv_dtype,
@@ -259,6 +282,7 @@ def _backend(
 def _quantize_qkv(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, device: torch.device
 ) -> tuple[Any, Any, Any, Any, Any]:
+    """Quantize Q/K/V to FP8; return them, their layout and scale-inv format."""
     qkv_dtype, _ = _fp8_dtypes()
     quantizer = _cs_quantizer(qkv_dtype, device)
     if "used_in_backward" not in cudnn._te_params(combine_and_quantize):
@@ -278,7 +302,7 @@ def forward(
     v: torch.Tensor,
     scale: float,
     dropout_p: float,
-    seed: int | None = None,  # noqa: ARG001 - interface parity
+    seed: int | None = None,  # noqa: ARG001 - unused, interface parity (see ..math)
     *,
     layout: Layout = "bhsd",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -296,7 +320,7 @@ def forward(
     seed : int, optional
         Unused.
     layout : {"bhsd", "bshd"}, optional
-        Layout of the inputs and of the returned ``out``.
+        Layout of the inputs and of the returned ``out``. Default ``"bhsd"``.
 
     Returns
     -------
@@ -306,12 +330,24 @@ def forward(
         Log-sum-exp, ``(b, h, s)``, fp32.
     rng_state : None
         Always ``None``: there is no dropout.
+
+    Raises
+    ------
+    ValueError
+        If ``dropout_p`` is not 0, or the inputs are outside the kernel's limits,
+        including a seq len of 1 for both ``q`` and ``k``.
+    RuntimeError
+        If the installed TE is not the pinned :data:`TE_FP8_VERSION`.
     """
     _check_version()
-    assert dropout_p == 0.0, "cudnn_fp8 core does not support dropout."
+    _check_no_dropout(dropout_p)
     _check_inputs(q, k, v, layout)
     b, h, s_q, s_kv, d = cudnn._shape(q, k, layout)
-    assert s_q > 1 or s_kv > 1, "attn_backend='te' (cuDNN core) needs seq len > 1."
+    if s_q == 1 and s_kv == 1:
+        raise ValueError(
+            "attn_backend='te' (cuDNN FP8 core) needs seq len > 1 for q or k, got 1 "
+            "for both."
+        )
     q_b, k_b, v_b = (cudnn._to_bshd(t, layout) for t in (q, k, v))
     device = q.device
     st = _state(device)
@@ -376,8 +412,8 @@ def backward(
     scale: float,
     *_: object,
     dropout_p: float = 0.0,
-    seed: int | None = None,  # noqa: ARG001 - interface parity
-    rng_state: torch.Tensor | None = None,  # noqa: ARG001
+    seed: int | None = None,  # noqa: ARG001 - unused, interface parity (see ..math)
+    rng_state: torch.Tensor | None = None,  # noqa: ARG001 - no dropout to replay
     layout: Layout = "bhsd",
     **__: object,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -417,9 +453,16 @@ def backward(
     -------
     tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         Gradients ``(dq, dk, dv)`` in ``layout``.
+
+    Raises
+    ------
+    ValueError
+        If ``dropout_p`` is not 0.
+    RuntimeError
+        If the installed TE is not the pinned :data:`TE_FP8_VERSION`.
     """
     _check_version()
-    assert dropout_p == 0.0, "cudnn_fp8 core does not support dropout."
+    _check_no_dropout(dropout_p)
     b, h, s_q, s_kv, d = cudnn._shape(q, k, layout)
     q_b, k_b, v_b, o_b, do_b = (
         cudnn._to_bshd(t, layout) for t in (q, k, v, out, grad_out)
@@ -430,7 +473,7 @@ def backward(
 
     q8, k8, v8, qkv_layout, scale_inv_format = _quantize_qkv(q_b, k_b, v_b, device)
     do8 = _cs_quantizer(grad_dtype, device)(do_b)
-    if os.environ.get("NVTE_DPA_FP8CS_O_in_F16", "1") != "1":
+    if not _o_in_f16():
         o_arg: Any = _cs_quantizer(qkv_dtype, device)(o_b)
     else:
         o_arg = o_b

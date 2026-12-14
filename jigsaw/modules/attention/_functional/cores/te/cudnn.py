@@ -38,6 +38,15 @@ try:
 except Exception:  # pragma: no cover - TE not installed (no container)
     CUDNN_CORE_AVAILABLE = False
 
+try:
+    # TE >= 2.20 describes the problem with one params object and returns
+    # ``(backend, reject_message)``; older TE takes 19 positional arguments.
+    from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+        FusedAttentionParams as _FusedAttentionParams,
+    )
+except Exception:  # pragma: no cover - TE < 2.20 or not installed
+    _FusedAttentionParams = None
+
 
 _LAYOUT = "bshd_bshd_bshd"
 
@@ -67,7 +76,11 @@ def check_head_dim(head_dim: int, device: torch.device) -> None:
     ValueError
         If ``head_dim`` is not a multiple of 8 or exceeds this GPU's limit.
     """
-    if device.type == "cuda" and CUDNN_CORE_AVAILABLE and _FusedAttentionParams:
+    if (
+        device.type == "cuda"
+        and CUDNN_CORE_AVAILABLE
+        and _FusedAttentionParams is not None
+    ):
         if head_dim % _HEAD_DIM_MULTIPLE == 0:
             try:
                 with torch.cuda.device(device):
@@ -201,17 +214,8 @@ def _full_cu_seqlens(batch: int, seqlen: int, device: torch.device) -> torch.Ten
     )
 
 
-try:
-    # TE >= 2.20 describes the problem with one params object and returns
-    # ``(backend, reject_message)``; older TE takes 19 positional arguments.
-    from transformer_engine.pytorch.attention.dot_product_attention.utils import (
-        FusedAttentionParams as _FusedAttentionParams,
-    )
-except Exception:
-    _FusedAttentionParams = None
-
-
 def _as_te_dtype(dtype: torch.dtype | tex.DType) -> tex.DType:
+    """Map a torch dtype to TE's ``tex.DType``; pass a ``tex.DType`` through."""
     return TE_DType[dtype] if isinstance(dtype, torch.dtype) else dtype
 
 

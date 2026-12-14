@@ -269,7 +269,7 @@ def select_core(device: torch.device) -> ModuleType:
     Returns
     -------
     ModuleType
-        The :mod:`.cudnn` or :mod:`.flash` core module.
+        The :mod:`.cudnn`, :mod:`.flash` or :mod:`.cudnn_fp8` core module.
 
     Raises
     ------

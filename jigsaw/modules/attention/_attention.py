@@ -304,7 +304,7 @@ class _TECoreHost(Protocol):
     te_core: ModuleType
 
 
-class _TEFp8Host(Protocol):
+class _TEFP8Host(Protocol):
     """Attributes the ``dpa_fp8`` builder and core use, shared the same way."""
 
     heads: int
@@ -811,7 +811,7 @@ class DistributedAttention(torch.nn.Module):
         return cast(torch.Tensor, out)
 
     def _build_te_dpa_fp8(
-        self: _TEFp8Host, head_dim: int, amax_group: dist.ProcessGroup | None
+        self: _TEFP8Host, head_dim: int, amax_group: dist.ProcessGroup | None
     ) -> Callable[..., torch.Tensor]:
         """Build ``te.DotProductAttention`` with an FP8 delayed-scaling recipe.
 
@@ -856,7 +856,7 @@ class DistributedAttention(torch.nn.Module):
         return self._te_dpa_fp8_core
 
     def _te_dpa_fp8_core(
-        self: _TEFp8Host,
+        self: _TEFP8Host,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
