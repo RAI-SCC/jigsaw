@@ -3,16 +3,20 @@
 Selection and dP-state tests run anywhere. The numerical tests need
 ``transformer_engine`` and a GPU whose cuDNN serves FP8 fused attention (sm90 and
 sm100); they skip otherwise, but an error raised by the core itself fails them. They
-compare the core against the fp32 ``math`` core, so the tolerances are those of 8-bit
-inputs, not of a bug-free fp32 kernel. Re-run them whenever the TE release
+compare the core against the fp32 ``math`` core, and ``DistributedAttention`` against
+a serial fp32 ``sdpa`` ``Attention``, so the tolerances are those of 8-bit inputs,
+not of a bug-free fp32 kernel. Re-run them whenever the TE release
 (``cudnn_fp8.TE_FP8_VERSION``) changes.
 """
 
 import pytest
 import torch
+import torch.distributed as dist
 
+from jigsaw.modules.attention import _attention as attention
 from jigsaw.modules.attention._functional.cores import math as math_core
 from jigsaw.modules.attention._functional.cores import te as te_cores
+from tests.parity import all_ranks_ok
 
 fp8 = te_cores.cudnn_fp8
 
@@ -248,3 +252,73 @@ class TestFp8Regressions:
             "dq dk dv".split(), (dq, dk, dv), ref[:3], strict=True
         ):
             assert _rel(got, want) < 0.3, name
+
+
+@pytest.mark.dist(4)
+@pytest.mark.te_required
+@pytest.mark.gpu_required
+@needs_fp8
+class TestDistributedPlain:
+    """``DistributedAttention`` on the plain path (no ring, no Ulysses) with the core.
+
+    The columns split the heads and each row attends within its own sequence chunk,
+    so the serial reference runs one fp32 ``sdpa`` attention per row chunk. Every rank
+    quantizes its own heads with its own current scale; nothing is reduced.
+    """
+
+    B, S, HEADS, HEAD_DIM = 2, 512, 4, 128
+    DIM = HEADS * HEAD_DIM
+
+    @pytest.fixture(autouse=True)
+    def _cudnn_fp8(self, monkeypatch):
+        monkeypatch.setenv("JIGSAW_TE_CORE", "cudnn_fp8")
+
+    @pytest.mark.parametrize(
+        "mesh_name",
+        ["process_mesh_dict_2x2", "process_mesh_dict_4x1"],
+        ids=["channel+spatial", "spatial"],
+    )
+    def test_forward_backward_match_serial(self, device, request, mesh_name):
+        mesh = request.getfixturevalue(mesh_name)
+        row, col = mesh["row"], mesh["col"]
+        world = dist.group.WORLD
+
+        # Identical serial weights and data on every rank, rounded to bf16 so the
+        # reference and the bf16 distributed module start from the same values.
+        torch.manual_seed(1)
+        serial = attention.Attention(
+            self.DIM, self.DIM, self.DIM, self.HEADS, device, dropout_p=0.0
+        )
+        with torch.no_grad():
+            for p in serial.parameters():
+                p.copy_(p.to(torch.bfloat16))
+        x = torch.randn(self.B, self.S, self.DIM, device=device)
+        x = x.to(torch.bfloat16).float()
+        g = torch.randn_like(x).to(torch.bfloat16).float()
+
+        dist_model = attention.Attention.convert_to_jigsaw(
+            serial, mesh, device, ring=False, attn_backend="te"
+        ).to(torch.bfloat16)
+        wired = getattr(dist_model, "te_core", None) is fp8
+        assert all_ranks_ok(wired, device, world), "cudnn_fp8 core not selected"
+
+        x_ref = x.clone().requires_grad_()
+        out_ref = torch.cat(
+            [serial(chunk) for chunk in x_ref.chunk(row.size(), dim=1)], dim=1
+        )
+        out_ref.backward(g)
+
+        s_len, c_len = self.S // row.size(), self.DIM // col.size()
+        seq = slice(row.rank() * s_len, (row.rank() + 1) * s_len)
+        chan = slice(col.rank() * c_len, (col.rank() + 1) * c_len)
+        x_local = x[:, seq, chan].to(torch.bfloat16).requires_grad_()
+        out = dist_model(x_local)
+        out.backward(g[:, seq, chan].to(torch.bfloat16))
+
+        out_err = _rel(out, out_ref[:, seq, chan])
+        grad_err = _rel(x_local.grad, x_ref.grad[:, seq, chan])
+        ok = out_err < 0.1 and grad_err < 0.25
+        assert all_ranks_ok(ok, device, world), (
+            f"rank {dist.get_rank()}: output rel err {out_err:.3g} (< 0.1), "
+            f"input grad rel err {grad_err:.3g} (< 0.25)"
+        )
