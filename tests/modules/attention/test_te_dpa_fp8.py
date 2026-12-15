@@ -13,6 +13,7 @@ import torch.distributed as dist
 import jigsaw
 from jigsaw.modules.attention import _attention as attention
 from jigsaw.modules.attention._functional.cores import te as te_cores
+from jigsaw.modules.attention._functional.cores.te import dpa_fp8
 from tests.parity import all_ranks_ok, assert_close
 
 CPU = torch.device("cpu")
@@ -54,25 +55,25 @@ def _build_attn(attn_backend, device, group, **overrides):
 class TestSelection:
     def test_requested_only_by_env(self, monkeypatch):
         monkeypatch.delenv("JIGSAW_TE_CORE", raising=False)
-        assert not te_cores.dpa_fp8_requested()
+        assert not dpa_fp8.dpa_fp8_requested()
         monkeypatch.setenv("JIGSAW_TE_CORE", "cudnn")
-        assert not te_cores.dpa_fp8_requested()
+        assert not dpa_fp8.dpa_fp8_requested()
         monkeypatch.setenv("JIGSAW_TE_CORE", "dpa_fp8")
-        assert te_cores.dpa_fp8_requested()
+        assert dpa_fp8.dpa_fp8_requested()
 
     def test_update_bwd_scales_switch(self, monkeypatch):
         monkeypatch.delenv("JIGSAW_TE_FP8_UPDATE_BWD_SCALES", raising=False)
-        assert te_cores.dpa_fp8_update_bwd_scales()
+        assert dpa_fp8.dpa_fp8_update_bwd_scales()
         monkeypatch.setenv("JIGSAW_TE_FP8_UPDATE_BWD_SCALES", "1")
-        assert te_cores.dpa_fp8_update_bwd_scales()
+        assert dpa_fp8.dpa_fp8_update_bwd_scales()
         monkeypatch.setenv("JIGSAW_TE_FP8_UPDATE_BWD_SCALES", "0")
-        assert not te_cores.dpa_fp8_update_bwd_scales()
+        assert not dpa_fp8.dpa_fp8_update_bwd_scales()
 
     def test_reduce_amax_switch(self, monkeypatch):
         monkeypatch.delenv("JIGSAW_TE_FP8_REDUCE_AMAX", raising=False)
-        assert te_cores.dpa_fp8_reduce_amax()
+        assert dpa_fp8.dpa_fp8_reduce_amax()
         monkeypatch.setenv("JIGSAW_TE_FP8_REDUCE_AMAX", "0")
-        assert not te_cores.dpa_fp8_reduce_amax()
+        assert not dpa_fp8.dpa_fp8_reduce_amax()
 
     @pytest.mark.parametrize(
         "installed,expected",
@@ -84,15 +85,15 @@ class TestSelection:
         ],
     )
     def test_te_version_parsing(self, monkeypatch, installed, expected):
-        monkeypatch.setattr(te_cores.importlib.metadata, "version", lambda _: installed)
-        assert te_cores._te_version() == expected
+        monkeypatch.setattr(dpa_fp8.importlib.metadata, "version", lambda _: installed)
+        assert dpa_fp8._te_version() == expected
 
     def test_te_version_without_te(self, monkeypatch):
         def missing(_):
-            raise te_cores.importlib.metadata.PackageNotFoundError
+            raise dpa_fp8.importlib.metadata.PackageNotFoundError
 
-        monkeypatch.setattr(te_cores.importlib.metadata, "version", missing)
-        assert te_cores._te_version() == (0, 0)
+        monkeypatch.setattr(dpa_fp8.importlib.metadata, "version", missing)
+        assert dpa_fp8._te_version() == (0, 0)
 
     def test_select_core_refuses_dpa_fp8(self, monkeypatch):
         """No core module runs dpa_fp8; returning one would silently run it in bf16."""
@@ -128,7 +129,33 @@ class TestSelection:
 
     def test_default_selection_never_picks_dpa_fp8(self, monkeypatch):
         monkeypatch.delenv("JIGSAW_TE_CORE", raising=False)
-        assert not te_cores.dpa_fp8_requested()
+        assert not dpa_fp8.dpa_fp8_requested()
+
+    def test_bwd_scale_update_queues_once_per_backward(self, monkeypatch):
+        """The private autograd APIs the queue relies on still work (CPU, no TE).
+
+        ``torch._C._current_graph_task_id`` and the execution engine's
+        ``queue_callback`` are not public; a PyTorch upgrade that drops them must
+        fail here rather than in training.
+        """
+        calls = []
+        monkeypatch.setattr(dpa_fp8, "_update_te_bwd_scales", lambda: calls.append(1))
+        for step in range(2):
+            x = torch.randn(4, requires_grad=True)
+            a, b = x * 2, x * 3
+            a.register_hook(dpa_fp8._bwd_scale_update_hook)
+            b.register_hook(dpa_fp8._bwd_scale_update_hook)
+            (a + b).sum().backward()
+            assert len(calls) == step + 1, f"step {step}: {len(calls)} updates"
+            assert dpa_fp8._bwd_update_task is None
+
+    def test_functorch_wrapped_detects_vmap(self):
+        """``run_attention`` picks its path with ``_functorch_wrapped``."""
+        x = torch.randn(3, 2)
+        assert not dpa_fp8._functorch_wrapped(x)
+        seen = []
+        torch.vmap(lambda t: seen.append(dpa_fp8._functorch_wrapped(t)) or t)(x)
+        assert seen == [True]
 
 
 class TestRejections:
@@ -213,12 +240,12 @@ class TestDpaFp8OnGpu:
         assert model._te_fp8_reduce_amax is False
         assert model._te_amax_group is None
         assert not getattr(model._te_fp8_recipe, "fp8_mha", False)
-        fixed = te_cores._te_version() >= te_cores._FIXED_S_MIN_TE
+        fixed = dpa_fp8._te_version() >= dpa_fp8._FIXED_S_MIN_TE
         assert model._te_fp8_fixed_s is fixed
         assert model._te_fp8_recipe.custom() is fixed
 
     @pytest.mark.skipif(
-        te_cores._te_version() < te_cores._FIXED_S_MIN_TE,
+        dpa_fp8._te_version() < dpa_fp8._FIXED_S_MIN_TE,
         reason="S's scale can only be fixed through CustomRecipe on TE >= 2.16",
     )
     def test_s_scale_stays_at_e4m3_max(self, device, solo_group):
@@ -267,6 +294,43 @@ class TestDpaFp8OnGpu:
             group=solo_group,
         )
 
+    def test_state_dict_round_trip_after_forward(self, device, solo_group, monkeypatch):
+        """TE pickles the recipe into the extra state once FP8 has run.
+
+        The state must survive ``torch.save`` and load into a fresh module, which
+        then continues exactly like the original (same weights and FP8 scales).
+        TE >= 2.21 loads that pickle only with ``NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE=1``;
+        this checkpoint is the test's own.
+        """
+        import io
+
+        monkeypatch.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")
+
+        model = _build_attn("te", device, solo_group).to(torch.bfloat16)
+        for step in range(2):
+            torch.manual_seed(step)
+            x = torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16)
+            model(x.requires_grad_()).sum().backward()
+        buffer = io.BytesIO()
+        torch.save(model.state_dict(), buffer)
+        buffer.seek(0)
+        state = torch.load(buffer, weights_only=False)
+
+        torch.manual_seed(123)
+        fresh = _build_attn("te", device, solo_group).to(torch.bfloat16)
+        fresh.load_state_dict(state)
+        x = torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16)
+        with torch.no_grad():
+            assert_close(
+                "dpa_fp8 module restored from state_dict",
+                fresh(x),
+                model(x),
+                atol=1e-3,
+                rtol=1e-2,
+                device=device,
+                group=solo_group,
+            )
+
     def test_attn_mask_raises(self, device, solo_group):
         model = _build_attn("te", device, solo_group)
         q = torch.randn(1, 16, 2, 128, device=device, dtype=torch.bfloat16)
@@ -293,7 +357,7 @@ class TestDpaFp8OnGpu:
         assert _rel(grads[0], grads[1]) < 0.25
 
     @pytest.mark.xfail(
-        te_cores._te_version() < te_cores._FIXED_S_MIN_TE,
+        dpa_fp8._te_version() < dpa_fp8._FIXED_S_MIN_TE,
         reason="TE < 2.16 derives S's scale from the softmax amax: diffuse inputs saturate",
         strict=True,
     )
@@ -330,6 +394,52 @@ class TestDpaFp8OnGpu:
             if step > 0:
                 assert 0.9 < _rel_norm(x1.grad, x2.grad) < 1.1, f"step {step}"
 
+    def test_bwd_scale_update_once_per_backward(self, device, solo_group, monkeypatch):
+        """Three FP8 layers in one graph: one backward-scale update per backward."""
+        calls = []
+        monkeypatch.setattr(dpa_fp8, "_update_te_bwd_scales", lambda: calls.append(1))
+        torch.manual_seed(0)
+        layers = [
+            _build_attn("te", device, solo_group).to(torch.bfloat16) for _ in range(3)
+        ]
+        for step in range(2):
+            x = torch.randn(2, 256, 256, device=device, dtype=torch.bfloat16)
+            for layer in layers:
+                x = layer(x)
+            x.sum().backward()
+            assert len(calls) == step + 1, f"step {step}: {len(calls)} updates"
+
+    def test_layers_share_one_recipe(self, device, solo_group):
+        """One recipe object for every layer: a recipe per layer costs host time."""
+        a, b = (_build_attn("te", device, solo_group) for _ in range(2))
+        assert a._te_fp8_recipe is b._te_fp8_recipe
+
+    def test_vmap_matches_sdpa(self, device, solo_group, monkeypatch):
+        """Under ``torch.vmap`` the core folds the samples into the batch.
+
+        Forward and backward against ``sdpa`` on the same samples, and still one
+        backward-scale update per backward.
+        """
+        calls = []
+        update = dpa_fp8._update_te_bwd_scales
+        monkeypatch.setattr(
+            dpa_fp8, "_update_te_bwd_scales", lambda: (calls.append(1), update())
+        )
+        fp8, ref = self._pair(device, solo_group)
+        fp8, ref = fp8.to(torch.bfloat16), ref.to(torch.bfloat16)
+        x = torch.randn(3, 2, 256, 256, device=device, dtype=torch.bfloat16)
+        g = torch.randn_like(x)
+        outs, grads = [], []
+        for model in (fp8, ref):
+            xi = x.clone().requires_grad_()
+            out = torch.vmap(model)(xi)
+            out.backward(g)
+            outs.append(out.detach())
+            grads.append(xi.grad)
+        assert len(calls) == 1, f"{len(calls)} backward-scale updates"
+        assert _rel(outs[0], outs[1]) < 0.1
+        assert _rel(grads[0], grads[1]) < 0.25
+
     def test_reduce_amax_off_is_wired(self, device, solo_group, monkeypatch):
         monkeypatch.setenv("JIGSAW_TE_FP8_REDUCE_AMAX", "0")
         model = _build_attn("te", device, solo_group)
@@ -355,7 +465,7 @@ class TestAmaxGroup:
 
     def test_channel_group(self, device):
         mesh = jigsaw.make_process_mesh({"row": 2, "col": 2}, device_type=device.type)
-        ok = te_cores.dpa_fp8_amax_group(mesh["col"]) is mesh["col"]
+        ok = dpa_fp8.dpa_fp8_amax_group(mesh["col"]) is mesh["col"]
         assert all_ranks_ok(ok, device, dist.group.WORLD), "not the channel group"
 
     def test_single_channel_rank_reduces_nothing(self, device):
@@ -365,7 +475,7 @@ class TestAmaxGroup:
             model_parallel_axes=("row", "col"),
             device_type=device.type,
         )
-        ok = te_cores.dpa_fp8_amax_group(mesh["col"]) is None
+        ok = dpa_fp8.dpa_fp8_amax_group(mesh["col"]) is None
         assert all_ranks_ok(ok, device, dist.group.WORLD), "a 1-rank group reduces"
 
 
