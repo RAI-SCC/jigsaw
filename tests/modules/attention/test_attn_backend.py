@@ -543,8 +543,9 @@ class TestTeLimitsOnH100:
     def test_cudnn_head_dim_check_matches_kernel(self, device, head_dim):
         """Head dims the check accepts run; the ones it rejects have no backend.
 
-        136 and 256 pin the per-architecture limit: served on sm90, rejected by the
-        check on Blackwell, where TE has no fused backward above 128.
+        136 and 256 pin the per-architecture limit. Before TE 2.20 they are served
+        on sm90 and rejected on Blackwell, where TE's table has no fused backward
+        above 128; from TE 2.20 on, cuDNN decides, and the check asks it too.
         """
         try:
             te_cores.cudnn.check_head_dim(head_dim, device)
