@@ -2,11 +2,11 @@
 
 :mod:`.cudnn` (TE's fused kernels) on sm90+, :mod:`.flash` (``flash_attn``) on
 sm80-89; see :func:`select_core`. Both implement the core contract in :mod:`..`.
-Set ``JIGSAW_TE_CORE=cudnn|flash|cudnn_fp8|dpa_fp8`` to override the choice;
-``cudnn_fp8`` (:mod:`.cudnn_fp8`) is the cuDNN core with FP8 attention GEMMs and is
-only ever picked this way. ``dpa_fp8`` makes the plain (non-ring, non-Ulysses) path
-call ``te.DotProductAttention`` under FP8 delayed scaling, which also runs on sm90;
-see :func:`dpa_fp8_requested`.
+Set ``JIGSAW_TE_CORE=cudnn|flash|cudnn_fp8|dpa_fp8`` to override the choice.
+``cudnn_fp8`` (:mod:`.cudnn_fp8`) is the cuDNN core with FP8 attention GEMMs, serves
+the ring, Ulysses and plain paths, and is only ever picked this way. ``dpa_fp8``
+(:mod:`.dpa_fp8`, not a core module) makes the plain (non-ring, non-Ulysses) path call
+``te.DotProductAttention`` under FP8 delayed scaling.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from types import ModuleType
 
 import torch
 
-from . import cudnn, cudnn_fp8, flash
+from . import cudnn, cudnn_fp8, dpa_fp8, flash
 
 #: Per-core availability: ``cudnn`` needs ``transformer_engine``, ``flash`` needs
 #: ``flash_attn``.
@@ -26,8 +26,8 @@ FLASH_CORE_AVAILABLE = flash.FLASH_CORE_AVAILABLE
 #: Whether ``attn_backend="te"`` can run (either core importable).
 TE_CORE_AVAILABLE = CUDNN_CORE_AVAILABLE or FLASH_CORE_AVAILABLE
 
-_ENV_OVERRIDE = "JIGSAW_TE_CORE"
-_DPA_FP8 = "dpa_fp8"
+_ENV_OVERRIDE = dpa_fp8._ENV_OVERRIDE
+_DPA_FP8 = dpa_fp8._DPA_FP8
 _CORES: dict[str, ModuleType] = {
     "cudnn": cudnn,
     "flash": flash,
@@ -46,8 +46,13 @@ def _available(core: ModuleType) -> bool:
     )
 
 
+#: SM major versions whose cuDNN serves FP8 fused attention: 9 (Hopper) and 10
+#: (Blackwell data center). sm12x returns CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH.
+_FP8_SM_MAJORS = (9, 10)
+
+
 def _require_fp8(device: torch.device) -> None:
-    """Raise unless the FP8 core can run: TE's FP8 path importable, sm90+, no ROCm."""
+    """Raise unless the FP8 core can run: TE's FP8 path importable, sm90 or sm100."""
     if not cudnn_fp8.CUDNN_FP8_CORE_AVAILABLE:
         raise RuntimeError(
             f"{_ENV_OVERRIDE}=cudnn_fp8 needs a transformer_engine whose FP8 "
@@ -55,21 +60,36 @@ def _require_fp8(device: torch.device) -> None:
         )
     if device.type == "cuda" and (
         torch.version.hip is not None
-        or torch.cuda.get_device_capability(device)[0] < _CUDNN_MIN_MAJOR
+        or torch.cuda.get_device_capability(device)[0] not in _FP8_SM_MAJORS
     ):
-        raise RuntimeError(f"{_ENV_OVERRIDE}=cudnn_fp8 needs an NVIDIA sm90+ GPU.")
+        raise RuntimeError(
+            f"{_ENV_OVERRIDE}=cudnn_fp8 needs an NVIDIA sm90 or sm100 GPU "
+            "(cuDNN has no FP8 fused attention elsewhere)."
+        )
 
 
-def dpa_fp8_requested() -> bool:
-    """Return whether ``JIGSAW_TE_CORE=dpa_fp8`` asks for TE's own FP8 attention.
+def check_head_dim(head_dim: int, device: torch.device) -> None:
+    """Check the TE core picked for ``device`` can serve ``head_dim``.
 
-    Returns
-    -------
-    bool
-        Whether the plain TE path uses ``te.DotProductAttention`` under
-        ``fp8_autocast`` with a delayed-scaling recipe.
+    ``dpa_fp8`` runs TE's cuDNN kernels through ``te.DotProductAttention``, so it
+    gets the :mod:`.cudnn` limits.
+
+    Parameters
+    ----------
+    head_dim : int
+        Per-head embedding dimension.
+    device : torch.device
+        Device the attention runs on.
+
+    Raises
+    ------
+    ValueError
+        If the core cannot serve ``head_dim``, or ``JIGSAW_TE_CORE`` names no core.
+    RuntimeError
+        If no suitable core is importable.
     """
-    return os.environ.get(_ENV_OVERRIDE) == _DPA_FP8
+    core = cudnn if dpa_fp8.dpa_fp8_requested() else select_core(device)
+    core.check_head_dim(head_dim, device)
 
 
 def select_core(device: torch.device) -> ModuleType:
@@ -87,20 +107,23 @@ def select_core(device: torch.device) -> ModuleType:
     Returns
     -------
     ModuleType
-        The :mod:`.cudnn` or :mod:`.flash` core module.
+        The :mod:`.cudnn`, :mod:`.flash` or :mod:`.cudnn_fp8` core module.
 
     Raises
     ------
     ValueError
-        If ``JIGSAW_TE_CORE`` names no core.
+        If ``JIGSAW_TE_CORE`` names no core, or is ``dpa_fp8``, which has no core
+        module: returning one would run that core instead of FP8.
     RuntimeError
         If no suitable core is importable.
     """
     override = os.environ.get(_ENV_OVERRIDE)
     if override == _DPA_FP8:
-        # te.DotProductAttention runs TE's cuDNN kernels; this module only serves
-        # the head-dim check.
-        return cudnn
+        raise ValueError(
+            f"{_ENV_OVERRIDE}=dpa_fp8 only serves the plain attention path of "
+            "DistributedAttention and Attention; the ring and Ulysses cores need "
+            f"the softmax LSE, such as {_ENV_OVERRIDE}=cudnn_fp8."
+        )
     if override is not None:
         if override not in _CORES:
             raise ValueError(
